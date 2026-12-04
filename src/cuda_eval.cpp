@@ -2018,7 +2018,8 @@ void jitc_var_call_assemble_cuda(CallData *call, uint32_t call_reg,
 
     for (uint32_t i = 0; i < call->n_out; ++i) {
         const Variable *v = jitc_var(call->outer_out[i]);
-        if (!v || !v->reg_index || (VarType) v->type != VarType::Bool)
+        if (!v || !v->reg_index || v->param_type == ParamType::Input ||
+            (VarType) v->type != VarType::Bool)
             continue;
 
         // Special handling for predicates
@@ -2040,7 +2041,7 @@ void jitc_var_call_assemble_cuda(CallData *call, uint32_t call_reg,
 
         for (uint32_t i = 0; i < call->n_out; ++i) {
             const Variable *v = jitc_var(call->outer_out[i]);
-            if (!v || !v->reg_index)
+            if (!v || !v->reg_index || v->param_type == ParamType::Input)
                 continue;
             jitc_cuda_mov_zero(v);
         }
