@@ -744,3 +744,22 @@ static void test08_debug_locations_llvm() {
 
 static int test08_debug_locations_registered =
     test_register("test08_debug_locations_llvm", test08_debug_locations_llvm);
+
+static void test09_set_target_null_features_llvm() {
+    // jit_llvm_set_target() accepts nullptr when no specific CPU features
+    // should be requested
+    std::string cpu = jit_llvm_target_cpu(),
+                features = jit_llvm_target_features();
+    uint32_t width = jit_llvm_vector_width();
+
+    jit_llvm_set_target(cpu.c_str(), nullptr, width);
+    UInt32L x = arange<UInt32L>(16) + 1;
+    x.eval();
+    jit_assert(x.read(15) == 16);
+
+    jit_llvm_set_target(cpu.c_str(), features.c_str(), width);
+}
+
+static int test09_set_target_null_features_registered =
+    test_register("test09_set_target_null_features_llvm",
+                  test09_set_target_null_features_llvm);
