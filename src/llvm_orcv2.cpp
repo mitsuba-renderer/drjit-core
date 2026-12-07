@@ -61,10 +61,12 @@ LLVMCodeModel jitc_llvm_code_model() {
 }
 
 static LLVMTargetMachineRef jitc_llvm_tm_create() {
+    // jit_llvm_set_target() accepts nullptr features, but
+    // LLVMCreateTargetMachine() assigns them to a std::string
     return LLVMCreateTargetMachine(
         jitc_llvm_target_ref, jitc_llvm_target_triple, jitc_llvm_target_cpu,
-        jitc_llvm_target_features, LLVMCodeGenLevelAggressive, LLVMRelocPIC,
-        jitc_llvm_code_model());
+        jitc_llvm_target_features ? jitc_llvm_target_features : "",
+        LLVMCodeGenLevelAggressive, LLVMRelocPIC, jitc_llvm_code_model());
 }
 
 static bool jitc_llvm_linker_init(bool debug) {
