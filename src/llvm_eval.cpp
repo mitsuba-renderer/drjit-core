@@ -75,6 +75,9 @@ static void jitc_llvm_render_trace(const Variable *v,
                                    const Variable *func,
                                    const Variable *scene);
 
+// Helper function to detect inputs that are not padded to the packet size.
+static bool jitc_llvm_is_unpadded(const Variable *v);
+
 // Helper functions to record DWARF line table metadata in debug mode.
 static void jitc_llvm_dbg_function_begin(const char *name, bool new_module);
 static void jitc_llvm_dbg_function_end();
@@ -179,8 +182,47 @@ void jitc_llvm_assemble(ThreadState *ts, ScheduledGroup group) {
                 const char *nontemporal =
                     vt == VarType::Float16 ? "" : ", !nontemporal !3";
 
-                fmt("    $v$s = load $M, ptr $v_p3, align $A, !alias.scope !2, !noalias !2$s\n",
-                    v, vt == VarType::Bool ? "_0" : "", v, v, v, nontemporal);
+                const char *suffix = vt == VarType::Bool ? "_0" : "";
+
+                if (!jitc_llvm_is_unpadded(v)) {
+                    fmt("    $v$s = load $M, ptr $v_p3, align $A, !alias.scope !2, !noalias !2$s\n",
+                        v, suffix, v, v, v, nontemporal);
+                } else {
+                    // Full packets use a regular load (kept on the
+                    // straight-line path via llvm.expect). The final, partial
+                    // packet uses a masked load that does not touch memory
+                    // beyond '%end'. A masked load in every iteration would be
+                    // simpler, but targets without native masked loads (SSE4.2,
+                    // NEON, and AVX2 for 8/16-bit types) scalarize it into one
+                    // branch per lane, which made kernels up to 100x slower.
+                    // '$v_rem' fits into 32 bits, since sizes are 32-bit.
+                    fmt_intrinsic("declare i1 @llvm.expect.i1(i1, i1)");
+                    fmt_intrinsic("declare $M @llvm.masked.load.v$w$H.p0(ptr, i32, <$w x i1>, $M)",
+                                  v, v, v);
+                    uint32_t l = v->reg_index;
+                    fmt("    $v_rem = sub i64 %end, %index\n"
+                        "    $v_full_0 = icmp uge i64 $v_rem, $w\n"
+                        "    $v_full = call i1 @llvm.expect.i1(i1 $v_full_0, i1 1)\n"
+                        "    br i1 $v_full, label %l_$u_full, label %l_$u_tail\n\n",
+                        v, v, v, v, v, v, l, l);
+                    fmt("l_$u_full:\n"
+                        "    $v_f = load $M, ptr $v_p3, align $A, !alias.scope !2, !noalias !2$s\n"
+                        "    br label %l_$u_done\n\n",
+                        l, v, v, v, v, nontemporal, l);
+                    fmt("l_$u_tail:\n"
+                        "    $v_r0 = trunc i64 $v_rem to i32\n"
+                        "    $v_r1 = insertelement <$w x i32> undef, i32 $v_r0, i32 0\n"
+                        "    $v_r2 = shufflevector <$w x i32> $v_r1, <$w x i32> undef, <$w x i32> $z\n"
+                        "    $v_m = icmp ugt <$w x i32> $v_r2, $s\n"
+                        "    $v_t = call $M @llvm.masked.load.v$w$H.p0(ptr $v_p3, i32 $A, <$w x i1> $v_m, $M $z), !alias.scope !2, !noalias !2\n"
+                        "    br label %l_$u_done\n\n",
+                        l, v, v, v, v, v, v, v, v, jitc_llvm_u32_arange_str,
+                        v, v, v, v, v, v, v, l);
+                    fmt("l_$u_done:\n"
+                        "    $v$s = phi $M [ $v_f, %l_$u_full ], [ $v_t, %l_$u_tail ]\n",
+                        l, v, suffix, v, v, l, v, l);
+                }
+
                 if (vt == VarType::Bool)
                     fmt("    $v = trunc $M $v_0 to $T\n", v, v, v, v);
             } else {
@@ -2123,6 +2165,22 @@ void jitc_var_call_assemble_llvm(CallData *call, uint32_t call_reg,
         fmt("    br label %l$u_done\n"
             "\nl$u_done:\n", call_reg, call_reg);
     }
+}
+
+/// Can a full packet load of the kernel input 'v' read past the end of its
+/// memory? Mapped user memory (``jit_var_mem_map(.., free=0)``, e.g. a zero-copy
+/// NumPy array) is not padded like Dr.Jit's own allocations, so this applies if
+/// its size is not a multiple of the packet size. Kernels compiled while
+/// recording a frozen function may later be replayed with any such input, so
+/// they mask the final packet of every non-scalar input. This is detected
+/// during code generation, where the packet size is known.
+static bool jitc_llvm_is_unpadded(const Variable *v) {
+    if ((ParamType) v->param_type != ParamType::Input || !v->is_evaluated() ||
+        v->is_array() || v->size == 1 || (VarType) v->type == VarType::Pointer)
+        return false;
+    if (jitc_flags() & (uint32_t) JitFlag::FreezingScope)
+        return true;
+    return v->retain_data && v->size % jitc_llvm_vector_width != 0;
 }
 
 // ============================================================================
