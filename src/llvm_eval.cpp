@@ -302,7 +302,7 @@ void jitc_llvm_render_epilogue() {
 
         if (is_intel) {
             put("-vzeroupper");
-            if (target_features)
+            if (has_target_features)
                 put(",");
         }
 
