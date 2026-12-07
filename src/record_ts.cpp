@@ -167,6 +167,10 @@ struct ReplayVariable {
     uint32_t index;
     RecordedVarInit init;
 
+    /// Does \c data refer to memory that Dr.Jit does not own (e.g. a
+    /// zero-copy NumPy array mapped via ``jit_var_mem_map(.., free=0)``)?
+    bool retain_data = false;
+
     ReplayVariable(RecordedVariable &rv) : index(rv.index), init(rv.init) { }
 
     /// Initializes the \ref ReplayVariable from a function input.
@@ -174,6 +178,7 @@ struct ReplayVariable {
         data       = input_variable->data;
         alloc_size = type_size[input_variable->type] * input_variable->size;
         data_size = alloc_size;
+        retain_data = input_variable->retain_data;
     }
 
     /**
@@ -1388,9 +1393,21 @@ int Recording::replay_block_reduce_bool(Operation &op) {
                  op.rtype == ReduceOp::Or ? "any" : "all", in_var.data, size,
                  out_var.data);
 
-    if (!dry_run)
-        ts->block_reduce_bool((uint8_t *) in_var.data, size,
-                              (uint8_t *) out_var.data, op.rtype);
+    if (!dry_run) {
+        // block_reduce_bool() pads its input in place, which is only valid for
+        // memory allocated by Dr.Jit (see jitc_var_reduce_bool_input())
+        uint8_t *values = (uint8_t *) in_var.data, *copy = nullptr;
+        if (in_var.retain_data &&
+            (size % 4 != 0 || (uintptr_t) values % 4 != 0)) {
+            copy = (uint8_t *) jitc_malloc(backend, size);
+            ts->memcpy_async(copy, values, size);
+            values = copy;
+        }
+        ts->block_reduce_bool(values, size, (uint8_t *) out_var.data,
+                              op.rtype);
+        if (copy)
+            jitc_free(copy);
+    }
 
     return true;
 }
