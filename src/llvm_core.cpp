@@ -140,6 +140,33 @@ bool jitc_llvm_init() {
     jitc_llvm_target_cpu = LLVMCreateMessage("apple-m1");
 #endif
 
+    if (const char *env = getenv("DRJIT_LLVM_VECTOR_WIDTH")) {
+        if (*env) {
+            bool digits_only = true;
+            unsigned long req = 0;
+            for (const char *p = env; *p; ++p) {
+                if (*p < '0' || *p > '9' || req > 1024) {
+                    digits_only = false;
+                    break;
+                }
+                req = req * 10 + (unsigned long) (*p - '0');
+            }
+            bool is_pow2 = req > 0 && (req & (req - 1)) == 0;
+            if (digits_only && is_pow2 && req >= 4 && req <= jitc_llvm_vector_width) {
+                jitc_log(Info,
+                         "jit_llvm_init(): overriding LLVM vector width %u -> %lu "
+                         "via DRJIT_LLVM_VECTOR_WIDTH",
+                         jitc_llvm_vector_width, req);
+                jitc_llvm_vector_width = (uint32_t) req;
+            } else {
+                jitc_log(Warn,
+                         "jit_llvm_init(): ignoring invalid DRJIT_LLVM_VECTOR_WIDTH='%s' "
+                         "(expected power-of-two in [4, %u]).",
+                         env, jitc_llvm_vector_width);
+            }
+        }
+    }
+
     jitc_llvm_init_success = jitc_llvm_vector_width > 1;
     jitc_llvm_max_align = jitc_llvm_vector_width * 4;
 
