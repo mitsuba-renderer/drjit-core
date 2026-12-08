@@ -455,3 +455,63 @@ TEST_ALL_FLOAT_AGNOSTIC(16_mask_reduce_unevaluated) {
         }
     }
 }
+TEST_CUDA_FP32(17_scatter_reduce_zero_skip_pad_drop) {
+    // Verify CUDA scatter_reduce(Add, Local) zero-skipping and trailing
+    // literal-zero padding elision match CPU reference across dense & sparse inputs.
+    const uint32_t N = 4096u, M = 128u;
+    const uint32_t widths[] = { 1u, 4u, 8u, 32u };
+    const uint32_t pads[]   = { 0u, 1u, 2u, 5u };
+
+    for (size_t wi = 0; wi < 4; ++wi) {
+        uint32_t C = widths[wi];
+        uint32_t pad = pads[wi];
+        for (int sparse = 0; sparse < 2; ++sparse) {
+            std::vector<uint32_t> h_idx(N);
+            std::vector<float> h_val(N);
+            std::vector<float> h_ref(M * C, 3.5f); // non-zero sentinel preserves padded lanes
+
+            for (uint32_t i = 0; i < N; ++i) {
+                uint32_t bin = (i * 2654435761u >> 16) % M;
+                h_idx[i] = bin;
+                float v = (sparse && ((i % 5) != 0)) ? 0.f : (float) ((i % 7) + 1) * 0.25f;
+                h_val[i] = v;
+                for (uint32_t c = 0; c < C - pad; ++c)
+                    h_ref[bin * C + c] += v * (1.f + 0.05f * (float) c);
+            }
+
+            UInt32 idx = UInt32::copy(h_idx.data(), N);
+            Float val = Float::copy(h_val.data(), N);
+            Float dst = full<Float>(3.5f, M * C);
+            dst.eval();
+            Mask mask = full<Mask>(true, N);
+
+            if (C == 1u) {
+                dst = Float::steal(jit_var_scatter(
+                    dst.index(), val.index(), idx.index(), mask.index(),
+                    ReduceOp::Add, ReduceMode::Local));
+            } else {
+                std::vector<Float> chs;
+                std::vector<uint32_t> ptrs(C);
+                chs.reserve(C);
+                for (uint32_t c = 0; c < C; ++c) {
+                    if (c >= C - pad)
+                        chs.push_back(Float(0.f)); // literal zero padding channel
+                    else
+                        chs.push_back(val * Float(1.f + 0.05f * (float) c));
+                    ptrs[c] = chs.back().index();
+                }
+                dst = Float::steal(jit_var_scatter_packet(
+                    C, dst.index(), ptrs.data(), idx.index(), mask.index(),
+                    ReduceOp::Add, ReduceMode::Local));
+            }
+            dst.eval();
+
+            std::vector<float> h_out(M * C);
+            jit_memcpy(Backend, h_out.data(), dst.data(), sizeof(float) * M * C);
+            for (size_t k = 0; k < M * C; ++k) {
+                float diff = std::abs(h_out[k] - h_ref[k]);
+                jit_assert(diff <= 1e-3f * std::max(1.f, std::abs(h_ref[k])));
+            }
+        }
+    }
+}
