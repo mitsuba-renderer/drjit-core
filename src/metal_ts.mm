@@ -443,12 +443,18 @@ Task *MetalThreadState::launch(Kernel kernel, KernelKey & /*key*/,
                         count:rw.size()
                         usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 
-        uint32_t threads_per_group = std::min<uint32_t>(
-            (uint32_t) pso.maxTotalThreadsPerThreadgroup, metal_max_threads);
-        threads_per_group =
-            (threads_per_group / metal_simd_width) * metal_simd_width;
-        if (threads_per_group == 0)
-            threads_per_group = metal_simd_width;
+        uint32_t threads_per_group;
+        if (kernel.metal.coop_tg_bytes > 0) {
+            [enc setThreadgroupMemoryLength:kernel.metal.coop_tg_bytes atIndex:0];
+            threads_per_group = 32u;
+        } else {
+            threads_per_group = std::min<uint32_t>(
+                (uint32_t) pso.maxTotalThreadsPerThreadgroup, metal_max_threads);
+            threads_per_group =
+                (threads_per_group / metal_simd_width) * metal_simd_width;
+            if (threads_per_group == 0)
+                threads_per_group = metal_simd_width;
+        }
 
         [enc dispatchThreads:MTLSizeMake(size, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(threads_per_group, 1, 1)];
