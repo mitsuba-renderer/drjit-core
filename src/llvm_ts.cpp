@@ -25,11 +25,6 @@ static void submit_cpu(KernelType type, KernelRecordingMode recording_mode,
         [](uint32_t index, void *payload) { ((Payload *) payload)->f(index); },
         &payload, sizeof(Payload), nullptr, 0);
 
-    if (unlikely(jit_flag(JitFlag::LaunchBlocking))) {
-        unlock_guard guard(state.lock);
-        task_wait(new_task);
-    }
-
     if (unlikely(jit_flag(JitFlag::KernelHistory))) {
         KernelHistoryEntry meta = {};
         meta.backend = JitBackend::LLVM;
@@ -44,8 +39,16 @@ static void submit_cpu(KernelType type, KernelRecordingMode recording_mode,
         e->task = new_task;
     }
 
+    // Publish new_task as the queue tail while holding state.lock before any
+    // blocking wait so concurrent submitters cannot have their tail overwritten.
     task_release(jitc_task);
     jitc_task = new_task;
+
+    if (unlikely(jit_flag(JitFlag::LaunchBlocking))) {
+        task_retain(new_task);
+        unlock_guard guard(state.lock);
+        task_wait_and_release(new_task);
+    }
 }
 
 /// Temporary scratch space for scheduled tasks
