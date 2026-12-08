@@ -103,8 +103,12 @@ static void jitc_metal_render_scatter_reduce_packet(const Variable *ptr,
     else
         put("{\n");
 
+    bool supports_metal4 =
+        state.metal_devices[thread_state_metal->device].supports_metal4;
     jitc_metal_emit_reduce_block((uint32_t) values.size(), values.data(), ptr,
-                                 index, psd->op, psd->mode == ReduceMode::Local);
+                                 index, psd->op,
+                                 psd->mode == ReduceMode::Local && supports_metal4,
+                                 psd->fast_math);
 
     put("}\n");
 }

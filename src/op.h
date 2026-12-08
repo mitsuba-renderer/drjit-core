@@ -130,6 +130,7 @@ extern uint32_t jitc_var_tanh_intrinsic(uint32_t a0);
 struct PacketScatterData {
     ReduceOp op     = ReduceOp::Identity;
     ReduceMode mode = ReduceMode::Auto;
+    bool fast_math  = false;
 
     std::vector<uint32_t> values;
     WeakRef to_reduce;

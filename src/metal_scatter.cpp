@@ -90,24 +90,21 @@ static void jitc_metal_emit_warp_match(const char *t, const Variable *ptr,
         tid, simd_width - 1, t, ptr, index, shiftamt);
 }
 
-/// Emit a scatter-reduction that separately reduces ``n``variables of type
-/// ``vt`` within the simdgroup, then atomically scatters the per-group result
-/// to memory. If ``aggregate`` is set, lanes sharing the base address
-/// pre-reduce through a SIMD butterfly so the group leader issues a single
-/// device atomic per channel.
+/// Emit a scatter-reduction of ``n`` variables of type ``vt``. Elides literal
+/// identity channels, uses hardware SIMD reductions on uniform addresses, keeps
+/// peer pre-reduction for narrow packets (2..4 live channels), and uses direct
+/// hardware-coalesced atomics for scalar and wide packets (>4 live channels)
+/// to avoid register spilling on Apple Silicon GPUs.
 void jitc_metal_emit_reduce_block(uint32_t n, const uint32_t *values,
                                   const Variable *ptr, const Variable *index,
-                                  ReduceOp op, bool aggregate) {
+                                  ReduceOp op, bool aggregate, bool fast_math) {
     const Variable *v0  = jitc_var(values[0]);
     VarType vt          = (VarType) v0->type;
     const char *op_name = metal_reduce_op_name[(int) op];
     const char *t       = type_name_metal[(int) vt];
 
-    // Pre-aggregation is only possible for some type/op combinations
     aggregate = aggregate && jitc_metal_can_reduce_local(vt, op);
 
-    // Native atomics exist for 32-bit ints (add/min/max/and/or) and float32
-    // (add). float32 min/max are emulated using integer atomics.
     bool native = vt == VarType::Int32 || vt == VarType::UInt32 ||
                   (vt == VarType::Float32 && op == ReduceOp::Add);
 
@@ -120,66 +117,134 @@ void jitc_metal_emit_reduce_block(uint32_t n, const uint32_t *values,
                          : vt == VarType::Int32   ? "atomic_int"
                                                   : "atomic_uint";
 
-    if (aggregate)
-        jitc_metal_emit_warp_match(t, ptr, index, log2i_ceil(type_size[(int) vt]));
+    bool allow_zero_skip =
+        op == ReduceOp::Add && (!jitc_is_float(vt) || fast_math);
 
-    for (uint32_t i = 0; i < n; ++i)
-        fmt("$s wval$u = $v;\n", t, i, jitc_var(values[i]));
-
-    if (aggregate) {
-        // Fully-coherent fast path: when every active lane shares the address,
-        // a single hardware reduction replaces the peer-group butterfly.
-        put("if (peers == active) {\n");
-        for (uint32_t i = 0; i < n; ++i)
-            fmt("    wval$u = $s(wval$u);\n", i, metal_simd_reduce_fn[(int) op], i);
-        put("} else {\n");
-        // Precompute the peer group structure once and then reuse across the packet
-        put("uint rank = popcount(peers & ((1u << lane) - 1u));\n"
-            "uint remaining = peers;\n"
-            "while (simd_any(popcount(remaining) > 1u)) {\n"
-            "    bool in_group  = ((remaining >> lane) & 1u) != 0u;\n"
-            "    uint upper     = remaining & ((~0u << lane) << 1);\n"
-            "    uint next_lane = upper ? ctz(upper) : lane;\n"
-            "    bool recv      = in_group && (rank & 1u) == 0u && upper != 0u;\n");
-        for (uint32_t i = 0; i < n; ++i)
-            fmt("$s shuf$u = simd_shuffle(wval$u, (ushort) next_lane);\n", t, i, i);
-        put("if (recv) {\n");
-        for (uint32_t i = 0; i < n; ++i)
-            jitc_metal_emit_combine(op, i);
-        put("    }\n"
-            "    uint drop = (uint) ((simd_vote::vote_t) simd_ballot(in_group && (rank & 1u) != 0u));\n"
-            "    remaining &= ~drop;\n"
-            "    if (in_group) rank >>= 1;\n"
-            "}\n"
-            "}\n"
-            "if (lane == ctz(peers)) {\n");
+    uint32_t ch_stack[64];
+    std::vector<uint32_t> ch_heap;
+    uint32_t *ch_idx = ch_stack;
+    if (unlikely(n > 64)) {
+        ch_heap.resize(n);
+        ch_idx = ch_heap.data();
     }
-
+    uint32_t m = 0;
     for (uint32_t i = 0; i < n; ++i) {
+        const Variable *vi = jitc_var(values[i]);
+        bool is_ident = false;
+        if (vi->is_literal()) {
+            if (allow_zero_skip && vi->literal == 0)
+                is_ident = true;
+            else if (op == ReduceOp::Or && vi->literal == 0)
+                is_ident = true;
+            else if (op == ReduceOp::And && (uint32_t) vi->literal == 0xFFFFFFFFu)
+                is_ident = true;
+        }
+        if (!is_ident)
+            ch_idx[m++] = i;
+    }
+    if (m == 0)
+        return;
+
+    auto emit_atomic = [&](uint32_t ch_off, const char *val_name) {
+        if (allow_zero_skip)
+            fmt("if ($s != ($t) 0) ", val_name, v0);
         if (native) {
             fmt("atomic_fetch_$s_explicit((device $s*)((device $t*) $v + ($v + $u)), "
-                "wval$u, memory_order_relaxed);\n",
-                op_name, atomic_t, v0, ptr, index, i, i);
+                "$s, memory_order_relaxed);\n",
+                op_name, atomic_t, v0, ptr, index, ch_off, val_name);
         } else {
-            // Reduce to an integer atomic, exploiting that IEEE-754 bit
-            // patterns order like signed integers when non-negative, and like
-            // unsigned integers in reverse otherwise.
             fmt("{\n"
                 "    device $t *_addr = (device $t*) $v + ($v + $u);\n"
-                "    int _val = as_type<int>(wval$u);\n"
+                "    int _val = as_type<int>($s);\n"
                 "    if (_val >= 0)\n"
                 "        atomic_fetch_$s_explicit((device atomic_int*) _addr, _val, memory_order_relaxed);\n"
                 "    else\n"
                 "        atomic_fetch_$s_explicit((device atomic_uint*) _addr, (uint) _val, memory_order_relaxed);\n"
                 "}\n",
-                v0, v0, ptr, index, i, i,
+                v0, v0, ptr, index, ch_off, val_name,
                 op == ReduceOp::Min ? "min" : "max",
                 op == ReduceOp::Min ? "max" : "min");
         }
+    };
+
+    auto emit_direct = [&](bool indented) {
+        for (uint32_t k = 0; k < m; ++k) {
+            char vname[24];
+            snprintf(vname, sizeof(vname), "r%u", jitc_var(values[ch_idx[k]])->reg_index);
+            if (indented)
+                put("    ");
+            emit_atomic(ch_idx[k], vname);
+        }
+    };
+
+    if (!aggregate) {
+        emit_direct(false);
+        return;
     }
 
-    if (aggregate)
-        put("}\n");
+    // Exact 64-bit uniform-address check across active lanes in the simdgroup
+    fmt("ulong _ka = (ulong) ((device $s*) $v + $v);\n"
+        "uint _klo = (uint) _ka;\n"
+        "uint _khi = (uint) (_ka >> 32);\n"
+        "if (simd_all(_klo == simd_broadcast_first(_klo) && _khi == simd_broadcast_first(_khi))) {\n",
+        t, ptr, index);
+
+    if (m <= 4) {
+        for (uint32_t k = 0; k < m; ++k)
+            fmt("    $s _sv$u = $s($v);\n",
+                t, k, metal_simd_reduce_fn[(int) op], jitc_var(values[ch_idx[k]]));
+        put("    if (simd_is_first()) {\n");
+        for (uint32_t k = 0; k < m; ++k) {
+            char vname[16];
+            snprintf(vname, sizeof(vname), "_sv%u", k);
+            put("        ");
+            emit_atomic(ch_idx[k], vname);
+        }
+        put("    }\n");
+    } else {
+        for (uint32_t k = 0; k < m; ++k) {
+            fmt("    { $s _sv = $s($v); if (simd_is_first()) ",
+                t, metal_simd_reduce_fn[(int) op], jitc_var(values[ch_idx[k]]));
+            emit_atomic(ch_idx[k], "_sv");
+            put("    }\n");
+        }
+    }
+
+    put("} else {\n");
+    if (m >= 2 && m <= 4) {
+        // Retain peer pre-reduction for narrow packets where register count is low
+        jitc_metal_emit_warp_match(t, ptr, index, log2i_ceil(type_size[(int) vt]));
+        for (uint32_t k = 0; k < m; ++k)
+            fmt("    $s wval$u = $v;\n", t, k, jitc_var(values[ch_idx[k]]));
+        put("    uint rank = popcount(peers & ((1u << lane) - 1u));\n"
+            "    uint remaining = peers;\n"
+            "    while (simd_any(popcount(remaining) > 1u)) {\n"
+            "        bool in_group  = ((remaining >> lane) & 1u) != 0u;\n"
+            "        uint upper     = remaining & ((~0u << lane) << 1);\n"
+            "        uint next_lane = upper ? ctz(upper) : lane;\n"
+            "        bool recv      = in_group && (rank & 1u) == 0u && upper != 0u;\n");
+        for (uint32_t k = 0; k < m; ++k)
+            fmt("        $s shuf$u = simd_shuffle(wval$u, (ushort) next_lane);\n", t, k, k);
+        put("        if (recv) {\n");
+        for (uint32_t k = 0; k < m; ++k)
+            jitc_metal_emit_combine(op, k);
+        put("        }\n"
+            "        uint drop = (uint) ((simd_vote::vote_t) simd_ballot(in_group && (rank & 1u) != 0u));\n"
+            "        remaining &= ~drop;\n"
+            "        if (in_group) rank >>= 1;\n"
+            "    }\n"
+            "    if (lane == ctz(peers)) {\n");
+        for (uint32_t k = 0; k < m; ++k) {
+            char vname[16];
+            snprintf(vname, sizeof(vname), "wval%u", k);
+            put("        ");
+            emit_atomic(ch_idx[k], vname);
+        }
+        put("    }\n");
+    } else {
+        emit_direct(true);
+    }
+    put("}\n");
 }
 
 void jitc_metal_render_scatter(Variable *v) {
@@ -189,7 +254,8 @@ void jitc_metal_render_scatter(Variable *v) {
     Variable *mask  = jitc_var(v->dep[3]);
 
     ReduceOp   op   = (ReduceOp) (uint32_t) v->literal;
-    ReduceMode mode = (ReduceMode) (uint32_t) (v->literal >> 32);
+    ReduceMode mode = (ReduceMode) ((v->literal >> 32) & 0xFFFFu);
+    bool fast_math  = ((v->literal >> 48) & 1u) != 0;
     bool is_unmasked = mask->is_literal() && mask->literal == 1;
 
     if (op == ReduceOp::Identity) {
@@ -215,7 +281,7 @@ void jitc_metal_render_scatter(Variable *v) {
 
     // Treat as a single-channel packet reduce
     uint32_t vi = v->dep[1];
-    jitc_metal_emit_reduce_block(1, &vi, ptr, index, op, aggregate);
+    jitc_metal_emit_reduce_block(1, &vi, ptr, index, op, aggregate, fast_math);
 
     put("}\n");
 }

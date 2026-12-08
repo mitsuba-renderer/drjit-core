@@ -1142,7 +1142,7 @@ static void jitc_cuda_render(Variable *v) {
             break;
 
         case VarKind::Scatter:
-            if (v->literal)
+            if ((ReduceOp) (uint32_t) v->literal != ReduceOp::Identity)
                 jitc_cuda_render_scatter_reduce(v, a0, a1, a2, a3);
             else
                 jitc_cuda_render_scatter(v, a0, a1, a2, a3);
