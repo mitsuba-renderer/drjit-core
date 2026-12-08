@@ -1420,3 +1420,62 @@ TEST_ALL(14_frozen_vcall) {
     jit_registry_remove(&a1);
     jit_registry_remove(&a2);
 }
+template <JitBackend Backend, typename Float, typename Int32,
+          typename UInt32, typename Mask, template <class> class Array>
+void test15_metal_air_linking_vcall_cache() {
+    // Exercise Metal AIR-linked symbolic calls across multiple callables and
+    // repeated launches (verifying both cold link and warm PSO cache replay).
+    struct Base {
+        virtual ~Base() {}
+        virtual UInt32 eval(UInt32 x) const = 0;
+    };
+    struct MulAdd : Base {
+        uint32_t a, b;
+        MulAdd(uint32_t a_, uint32_t b_) : a(a_), b(b_) {}
+        UInt32 eval(UInt32 x) const override { return x * a + b; }
+    };
+
+    const char *domain = "air_link_cache_test";
+    MulAdd c1(3, 5), c2(7, 11), c3(13, 17);
+    jit_registry_put(backend_name(Backend), domain, &c1);
+    jit_registry_put(backend_name(Backend), domain, &c2);
+    jit_registry_put(backend_name(Backend), domain, &c3);
+
+    auto f_call = [](void *self, uint32_t *inputs, uint32_t *outputs) {
+        Base *base = (Base *) self;
+        UInt32 x = UInt32::borrow(inputs[0]);
+        UInt32 y = base->eval(x);
+        jit_var_inc_ref(y.index());
+        outputs[0] = y.index();
+    };
+
+    for (int iter = 0; iter < 3; ++iter) {
+        uint32_t n = 256u + (uint32_t) iter * 64u;
+        UInt32 self = (arange<UInt32>(n) % 3u) + 1u;
+        UInt32 x = arange<UInt32>(n) + (uint32_t) iter;
+        Mask mask = full<Mask>(true, n);
+        uint32_t in_idx[1] = { x.index() };
+        uint32_t out_idx[1] = { 0 };
+
+        symbolic_call<3, 1, 1>(
+            Backend, backend_name(Backend), domain, false,
+            self.index(), mask.index(), f_call, in_idx, out_idx);
+
+        UInt32 res = UInt32::steal(out_idx[0]);
+        res.eval();
+
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t k = i % 3u;
+            uint32_t xi = i + (uint32_t) iter;
+            uint32_t expected = (k == 0) ? (xi * 3u + 5u)
+                              : (k == 1) ? (xi * 7u + 11u)
+                                         : (xi * 13u + 17u);
+            jit_assert(res.read(i) == expected);
+        }
+    }
+
+    jit_registry_remove(&c1);
+    jit_registry_remove(&c2);
+    jit_registry_remove(&c3);
+}
+TEST_REGISTER_METAL(15_metal_air_linking_vcall_cache, _metal, FloatM)
