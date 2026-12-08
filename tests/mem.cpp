@@ -396,3 +396,57 @@ TEST_ALL(20_eval_exception_rollback_partial) {
     a.eval();
     jit_assert(all(eq(a, arange<UInt32>(2 * n) + 5)));
 }
+TEST_LLVM(21_parallel_memset_memcpy) {
+    // Exercise both paths below and above the 2 MiB parallel chunking threshold,
+    // including odd/unaligned tails and LaunchBlocking mode.
+    const uint32_t sizes[] = { 65536u, 2097151u, 2097152u, 4194321u };
+    const bool blocking_modes[] = { false, true };
+    uint32_t prev_flags = jit_flags();
+
+    for (size_t bm = 0; bm < 2; ++bm) {
+        jit_set_flag(JitFlag::LaunchBlocking, blocking_modes[bm]);
+        for (size_t si = 0; si < 4; ++si) {
+            uint32_t n_bytes = sizes[si];
+
+            // 1-byte memset + memcpy round-trip
+            void *p1 = jit_malloc(JitBackend::LLVM, n_bytes);
+            void *p2 = jit_malloc(JitBackend::LLVM, n_bytes);
+            uint8_t pat1 = 0x5Au;
+            jit_memset_async(JitBackend::LLVM, p1, n_bytes, 1, &pat1);
+            jit_memcpy_async(JitBackend::LLVM, p2, p1, n_bytes);
+            jit_sync_thread();
+
+            const uint8_t *b1 = (const uint8_t *) p1;
+            const uint8_t *b2 = (const uint8_t *) p2;
+            jit_assert(b1[0] == pat1 && b1[n_bytes / 2] == pat1 && b1[n_bytes - 1] == pat1);
+            jit_assert(b2[0] == pat1 && b2[n_bytes / 2] == pat1 && b2[n_bytes - 1] == pat1);
+
+            // Zero fill
+            uint8_t zero = 0u;
+            jit_memset_async(JitBackend::LLVM, p2, n_bytes, 1, &zero);
+            jit_sync_thread();
+            jit_assert(b2[0] == 0u && b2[n_bytes / 2] == 0u && b2[n_bytes - 1] == 0u);
+
+            // 4-byte non-zero pattern (multiple of 4)
+            uint32_t n4 = n_bytes / 4;
+            uint32_t pat4 = 0x3F800000u; // 1.0f
+            jit_memset_async(JitBackend::LLVM, p1, n4, 4, &pat4);
+            jit_sync_thread();
+            const uint32_t *w1 = (const uint32_t *) p1;
+            jit_assert(w1[0] == pat4 && w1[n4 / 2] == pat4 && w1[n4 - 1] == pat4);
+
+            // 8-byte non-zero pattern (multiple of 8)
+            uint32_t n8 = n_bytes / 8;
+            uint64_t pat8 = 0x0123456789ABCDEFull;
+            jit_memset_async(JitBackend::LLVM, p1, n8, 8, &pat8);
+            jit_memcpy_async(JitBackend::LLVM, p2, p1, (size_t) n8 * 8);
+            jit_sync_thread();
+            const uint64_t *q2 = (const uint64_t *) p2;
+            jit_assert(q2[0] == pat8 && q2[n8 / 2] == pat8 && q2[n8 - 1] == pat8);
+
+            jit_free(p1);
+            jit_free(p2);
+        }
+    }
+    jit_set_flags(prev_flags);
+}
