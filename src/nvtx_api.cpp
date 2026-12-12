@@ -84,6 +84,8 @@ static void *nvtxPointers[NVTX_CBID_ALL_SIZE];
 static void **nvtxPointers_p[NVTX_CBID_ALL_SIZE];
 nvtxDomainHandle_t nvtxDomain = nullptr;
 
+namespace jitc_nvtx {
+
 void (NVTX_API *nvtxDomainMarkEx)(nvtxDomainHandle_t,
                                   const nvtxEventAttributes_t *) = nullptr;
 int (NVTX_API *nvtxDomainRangePushEx)(nvtxDomainHandle_t,
@@ -95,6 +97,8 @@ nvtxStringHandle_t
 nvtxDomainHandle_t (NVTX_API *nvtxDomainCreateA)(const char *) = nullptr;
 void (NVTX_API *nvtxDomainDestroy)(nvtxDomainHandle_t) = nullptr;
 void (NVTX_API *nvtxInitialize)(const void *) = nullptr;
+
+} // namespace jitc_nvtx
 
 static  const void * NVTX_API nvtxGetExportTable(uint32_t etid) {
     switch (etid) {

@@ -154,6 +154,9 @@ struct OptixNetworkDescription {
     unsigned int numLayers;
 };
 
+// A namespace keeps these pointers' symbols apart from OptiX's own functions
+namespace jitc_optix {
+
 DR_OPTIX_SYM(OptixResult (*optixQueryFunctionTable)(int, unsigned int, void *,
                                                     const void **, void *,
                                                     size_t));
@@ -206,5 +209,9 @@ DR_OPTIX_SYM(OptixResult (*optixCoopVecMatrixConvert)(
 DR_OPTIX_SYM(OptixResult (*optixCoopVecMatrixComputeSize)(
     OptixDeviceContext, unsigned int, unsigned int, OptixCoopVecElemType,
     OptixCoopVecMatrixLayout, size_t, size_t *));
+
+} // namespace jitc_optix
+
+using namespace jitc_optix;
 
 #endif // defined(DRJIT_ENABLE_OPTIX)

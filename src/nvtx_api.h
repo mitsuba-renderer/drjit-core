@@ -50,6 +50,9 @@ struct nvtxEventAttributes_t {
     const void *message;
 };
 
+// A namespace keeps these pointers' symbols apart from NVTX's own functions
+namespace jitc_nvtx {
+
 extern void (NVTX_API *nvtxDomainMarkEx)(nvtxDomainHandle_t,
                                          const nvtxEventAttributes_t *);
 extern int (NVTX_API *nvtxDomainRangePushEx)(nvtxDomainHandle_t,
@@ -60,3 +63,7 @@ extern nvtxStringHandle_t
 extern nvtxDomainHandle_t (*nvtxDomainCreateA)(const char *);
 extern void (NVTX_API *nvtxDomainDestroy)(nvtxDomainHandle_t);
 extern void (NVTX_API *nvtxInitialize)(const void *);
+
+} // namespace jitc_nvtx
+
+using namespace jitc_nvtx;

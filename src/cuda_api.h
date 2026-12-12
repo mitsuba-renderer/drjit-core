@@ -275,6 +275,9 @@ struct CUDA_MEMCPY3D {
 #  define DR_CUDA_SYM(x) extern x;
 #endif
 
+// A namespace keeps these pointers' symbols apart from the driver's functions
+namespace jitc_cuda {
+
 // Driver API
 DR_CUDA_SYM(CUresult (*cuCtxEnablePeerAccess)(CUcontext, unsigned int));
 DR_CUDA_SYM(CUresult (*cuCtxSynchronize)());
@@ -394,5 +397,9 @@ DR_CUDA_SYM(CUresult (*cuGraphicsSubResourceGetMappedArray)(
 DR_CUDA_SYM(CUresult (*cuGraphicsResourceGetMappedPointer)(CUdeviceptr *,
                                                            size_t *,
                                                            CUgraphicsResource));
+
+} // namespace jitc_cuda
+
+using namespace jitc_cuda;
 
 #endif

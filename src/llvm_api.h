@@ -74,6 +74,9 @@ using LLVMOrcLLJITBuilderObjectLinkingLayerCreatorFunction =
 #  define DR_LLVM_SYM(x) extern x;
 #endif
 
+// A namespace keeps these pointers' symbols apart from LLVM's own functions
+namespace jitc_llvm {
+
 DR_LLVM_SYM(void (*LLVMInitializeDrJitAsmPrinter)());
 DR_LLVM_SYM(void (*LLVMInitializeDrJitTarget)());
 DR_LLVM_SYM(void (*LLVMInitializeDrJitTargetInfo)());
@@ -160,4 +163,8 @@ DR_LLVM_SYM(LLVMErrorRef (*LLVMOrcCreateObjectLinkingLayerWithInProcessMemoryMan
 
 // Debugger registration of JIT-compiled code (LLVM 18+)
 DR_LLVM_SYM(LLVMErrorRef (*LLVMOrcLLJITEnableDebugSupport)(LLVMOrcLLJITRef));
+
+} // namespace jitc_llvm
+
+using namespace jitc_llvm;
 #endif
