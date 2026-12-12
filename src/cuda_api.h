@@ -27,7 +27,7 @@ extern void jitc_cuda_sync_stream(uintptr_t stream);
 #  include <cuda.h>
 #  include <cudaProfiler.h>
 // Internal function that is not in <cuda.h>, but gets loaded by the driver.
-extern CUresult (*cuStreamWaitEvent_ptsz)(CUstream, CUevent, unsigned int);
+extern "C" CUresult CUDAAPI cuStreamWaitEvent_ptsz(CUstream, CUevent, unsigned int);
 
 // CUDA / OpenGL interop. Declare the GL-specific registration functions
 // ourselves to avoid pulling in <cudaGL.h> (and thus <GL/gl.h>).
