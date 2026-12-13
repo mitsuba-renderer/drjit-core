@@ -27,7 +27,7 @@ extern void jitc_cuda_sync_stream(uintptr_t stream);
 #  include <cuda.h>
 #  include <cudaProfiler.h>
 // Internal function that is not in <cuda.h>, but gets loaded by the driver.
-extern CUresult (*cuStreamWaitEvent_ptsz)(CUstream, CUevent, unsigned int);
+extern "C" CUresult CUDAAPI cuStreamWaitEvent_ptsz(CUstream, CUevent, unsigned int);
 
 // CUDA / OpenGL interop. Declare the GL-specific registration functions
 // ourselves to avoid pulling in <cudaGL.h> (and thus <GL/gl.h>).
@@ -275,6 +275,9 @@ struct CUDA_MEMCPY3D {
 #  define DR_CUDA_SYM(x) extern x;
 #endif
 
+// A namespace keeps these pointers' symbols apart from the driver's functions
+namespace jitc_cuda {
+
 // Driver API
 DR_CUDA_SYM(CUresult (*cuCtxEnablePeerAccess)(CUcontext, unsigned int));
 DR_CUDA_SYM(CUresult (*cuCtxSynchronize)());
@@ -394,5 +397,9 @@ DR_CUDA_SYM(CUresult (*cuGraphicsSubResourceGetMappedArray)(
 DR_CUDA_SYM(CUresult (*cuGraphicsResourceGetMappedPointer)(CUdeviceptr *,
                                                            size_t *,
                                                            CUgraphicsResource));
+
+} // namespace jitc_cuda
+
+using namespace jitc_cuda;
 
 #endif
