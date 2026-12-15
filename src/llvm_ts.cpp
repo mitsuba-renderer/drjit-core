@@ -25,11 +25,6 @@ static void submit_cpu(KernelType type, KernelRecordingMode recording_mode,
         [](uint32_t index, void *payload) { ((Payload *) payload)->f(index); },
         &payload, sizeof(Payload), nullptr, 0);
 
-    if (unlikely(jit_flag(JitFlag::LaunchBlocking))) {
-        unlock_guard guard(state.lock);
-        task_wait(new_task);
-    }
-
     if (unlikely(jit_flag(JitFlag::KernelHistory))) {
         KernelHistoryEntry meta = {};
         meta.backend = JitBackend::LLVM;
@@ -44,8 +39,16 @@ static void submit_cpu(KernelType type, KernelRecordingMode recording_mode,
         e->task = new_task;
     }
 
+    // Publish new_task as the queue tail while holding state.lock before any
+    // blocking wait so concurrent submitters cannot have their tail overwritten.
     task_release(jitc_task);
     jitc_task = new_task;
+
+    if (unlikely(jit_flag(JitFlag::LaunchBlocking))) {
+        task_retain(new_task);
+        unlock_guard guard(state.lock);
+        task_wait_and_release(new_task);
+    }
 }
 
 /// Temporary scratch space for scheduled tasks
@@ -209,65 +212,105 @@ LLVMThreadState::launch(Kernel kernel, KernelKey & /*key*/,
 }
 
 void LLVMThreadState::memset_async(void *ptr, uint32_t size_, uint32_t isize,
-                                   const void *src){
+                                   const void *src) {
     if (isize != 1 && isize != 2 && isize != 4 && isize != 8)
         jitc_raise("jit_memset_async(): invalid element size (must be 1, 2, 4, or 8)!");
 
     jitc_trace("jit_memset_async(" DRJIT_PTR ", isize=%u, size=%u)",
-              (uintptr_t) ptr, isize, size_);
+               (uintptr_t) ptr, isize, size_);
 
     if (size_ == 0)
         return;
 
     size_t size = size_;
 
-    // Try to convert into ordinary memset if possible
-    uint64_t zero = 0;
-    if (memcmp(src, &zero, isize) == 0) {
+    uint8_t pat[8] = { 0 };
+    std::memcpy(pat, src, isize);
+    bool is_zero = true;
+    for (uint32_t k = 0; k < isize; ++k)
+        is_zero &= (pat[k] == 0);
+
+    if (is_zero) {
         size *= isize;
         isize = 1;
     }
 
+    size_t total_bytes = size * (size_t) isize;
+    constexpr size_t PARALLEL_MIN_BYTES = 2 * 1024 * 1024;
+    uint32_t n_threads = pool_size() + 1;
+    uint32_t n_chunks = 1;
+    if (total_bytes >= PARALLEL_MIN_BYTES && n_threads > 1) {
+        size_t max_chunks = total_bytes / (1024 * 1024);
+        n_chunks = (uint32_t) std::min<size_t>(n_threads, std::max<size_t>(1, max_chunks));
+    }
 
-    // LLVM Specific
-    uint8_t src8[8] { };
-    std::memcpy(&src8, src, isize);
+    uint8_t  v8  = 0;
+    uint16_t v16 = 0;
+    uint32_t v32 = 0;
+    uint64_t v64 = 0;
+    std::memcpy(&v8,  pat, 1);
+    std::memcpy(&v16, pat, 2);
+    std::memcpy(&v32, pat, 4);
+    std::memcpy(&v64, pat, 8);
+    bool aligned = (((uintptr_t) ptr) & (isize - 1)) == 0;
 
-    submit_cpu(KernelType::Memset, this->recording_mode,
-        [ptr, src8, size, isize](uint32_t) {
-            switch (isize) {
-                case 1:
-                    memset(ptr, src8[0], size);
-                    break;
+    if (n_chunks > 1) {
+        size_t chunk_elems = (size + n_chunks - 1) / n_chunks;
+        submit_cpu(
+            KernelType::Memset, this->recording_mode,
+            [ptr, size, isize, chunk_elems, v8, v16, v32, v64, aligned](uint32_t idx) {
+                size_t start = (size_t) idx * chunk_elems;
+                if (start >= size)
+                    return;
+                size_t count = std::min(chunk_elems, size - start);
+                uint8_t *dst_b = (uint8_t *) ptr + start * (size_t) isize;
+                if (isize == 1) {
+                    std::memset(dst_b, v8, count);
+                } else if (!aligned) {
+                    const void *pv = (isize == 2) ? (const void *) &v16
+                                   : (isize == 4) ? (const void *) &v32
+                                                  : (const void *) &v64;
+                    for (size_t k = 0; k < count; ++k)
+                        std::memcpy(dst_b + k * isize, pv, isize);
+                } else if (isize == 2) {
+                    uint16_t *d = (uint16_t *) dst_b;
+                    for (size_t k = 0; k < count; ++k) d[k] = v16;
+                } else if (isize == 4) {
+                    uint32_t *d = (uint32_t *) dst_b;
+                    for (size_t k = 0; k < count; ++k) d[k] = v32;
+                } else {
+                    uint64_t *d = (uint64_t *) dst_b;
+                    for (size_t k = 0; k < count; ++k) d[k] = v64;
+                }
+            },
+            (uint32_t) std::min<size_t>(size, 0xffffffffu), n_chunks);
+        return;
+    }
 
-                case 2: {
-                        uint16_t value = ((uint16_t *) src8)[0],
-                                *p = (uint16_t *) ptr;
-                        for (uint32_t i = 0; i < size; ++i)
-                            p[i] = value;
-                    }
-                    break;
-
-                case 4: {
-                        uint32_t value = ((uint32_t *) src8)[0],
-                                *p = (uint32_t *) ptr;
-                        for (uint32_t i = 0; i < size; ++i)
-                            p[i] = value;
-                    }
-                    break;
-
-                case 8: {
-                        uint64_t value = ((uint64_t *) src8)[0],
-                                *p = (uint64_t *) ptr;
-                        for (uint32_t i = 0; i < size; ++i)
-                            p[i] = value;
-                    }
-                    break;
+    submit_cpu(
+        KernelType::Memset, this->recording_mode,
+        [ptr, size, isize, v8, v16, v32, v64, aligned](uint32_t) {
+            uint8_t *dst_b = (uint8_t *) ptr;
+            if (isize == 1) {
+                std::memset(dst_b, v8, size);
+            } else if (!aligned) {
+                const void *pv = (isize == 2) ? (const void *) &v16
+                               : (isize == 4) ? (const void *) &v32
+                                              : (const void *) &v64;
+                for (size_t k = 0; k < size; ++k)
+                    std::memcpy(dst_b + k * isize, pv, isize);
+            } else if (isize == 2) {
+                uint16_t *d = (uint16_t *) dst_b;
+                for (size_t k = 0; k < size; ++k) d[k] = v16;
+            } else if (isize == 4) {
+                uint32_t *d = (uint32_t *) dst_b;
+                for (size_t k = 0; k < size; ++k) d[k] = v32;
+            } else {
+                uint64_t *d = (uint64_t *) dst_b;
+                for (size_t k = 0; k < size; ++k) d[k] = v64;
             }
         },
-
-        (uint32_t) size
-    );
+        (uint32_t) std::min<size_t>(size, 0xffffffffu), 1);
 }
 
 void LLVMThreadState::block_reduce(VarType vt, ReduceOp op, uint32_t size,
@@ -941,15 +984,37 @@ uint32_t LLVMThreadState::block_mkperm(const uint32_t *ptr, uint32_t size,
 }
 
 void LLVMThreadState::memcpy_async(void *dst, const void *src, size_t size) {
-    submit_cpu(
-        KernelType::Memcpy,
-        this->recording_mode,
-        [dst, src, size](uint32_t) {
-            std::memcpy(dst, src, size);
-        },
+    jitc_trace("jit_memcpy_async(" DRJIT_PTR " <- " DRJIT_PTR ", size=%zu)",
+               (uintptr_t) dst, (uintptr_t) src, size);
+    if (size == 0)
+        return;
 
-        (uint32_t) size
-    );
+    constexpr size_t PARALLEL_MIN_BYTES = 2 * 1024 * 1024;
+    uint32_t n_threads = pool_size() + 1;
+    uint32_t n_chunks = 1;
+    if (size >= PARALLEL_MIN_BYTES && n_threads > 1) {
+        size_t max_chunks = size / (1024 * 1024);
+        n_chunks = (uint32_t) std::min<size_t>(n_threads, std::max<size_t>(1, max_chunks));
+    }
+
+    if (n_chunks > 1) {
+        size_t chunk_bytes = (size + n_chunks - 1) / n_chunks;
+        submit_cpu(
+            KernelType::Memcpy, this->recording_mode,
+            [dst, src, size, chunk_bytes](uint32_t idx) {
+                size_t start = (size_t) idx * chunk_bytes;
+                if (start >= size)
+                    return;
+                size_t count = std::min(chunk_bytes, size - start);
+                std::memcpy((uint8_t *) dst + start, (const uint8_t *) src + start, count);
+            },
+            (uint32_t) std::min<size_t>(size, 0xffffffffu), n_chunks);
+    } else {
+        submit_cpu(
+            KernelType::Memcpy, this->recording_mode,
+            [dst, src, size](uint32_t) { std::memcpy(dst, src, size); },
+            (uint32_t) std::min<size_t>(size, 0xffffffffu), 1);
+    }
 }
 
 void LLVMThreadState::memcpy(void *dst, const void *src, size_t size) {
