@@ -54,10 +54,12 @@ std::vector<MetalScene *> metal_kernel_scenes;
 // Index into ``params.args[]`` when the kernel receives a
 // visible-function-table handle, or -1 otherwise.
 int metal_vft_arg_index = -1;
+uint32_t metal_coop_tg_bytes = 0;
 
 void jitc_metal_assemble_reset() {
     metal_kernel_scenes.clear();
     metal_vft_arg_index = -1;
+    metal_coop_tg_bytes = 0;
 }
 
 void metal_register_kernel_scene(MetalScene *scene) {
@@ -170,6 +172,17 @@ void jitc_metal_assemble(ThreadState *ts, ScheduledGroup group,
                          uint32_t /*n_regs*/, uint32_t n_params) {
     (void) ts;
 
+    metal_coop_tg_bytes = 0;
+    for (uint32_t gi = group.start; gi != group.end; ++gi) {
+        Variable *v = jitc_var(schedule[gi].index);
+        if ((VarKind) v->kind == VarKind::CoopVecOuterProductAccum) {
+            uint32_t tg = jitc_metal_coop_outer_product_tg_bytes(
+                v, jitc_var(v->dep[1]), jitc_var(v->dep[2]));
+            if (tg > metal_coop_tg_bytes)
+                metal_coop_tg_bytes = tg;
+        }
+    }
+
     // ``args`` covers every real kernel parameter, plus a trailing slot for the
     // visible function table (appended at launch) when the kernel has calls.
     fmt("struct Params {\n"
@@ -179,9 +192,17 @@ void jitc_metal_assemble(ThreadState *ts, ScheduledGroup group,
         metal_vft_arg_index >= 0 ? n_params
                                  : (n_params > 1 ? n_params - 1 : 1));
 
-    fmt("kernel void drjit_^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^(\n"
-        "    constant Params& params [[buffer(0)]],\n"
-        "    uint r0 [[thread_position_in_grid]]) {\n");
+    if (metal_coop_tg_bytes > 0) {
+        fmt("kernel void drjit_^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^(\n"
+            "    constant Params& params [[buffer(0)]],\n"
+            "    threadgroup float* _coop_sh [[threadgroup(0)]],\n"
+            "    uint _sg_lane [[thread_index_in_simdgroup]],\n"
+            "    uint r0 [[thread_position_in_grid]]) {\n");
+    } else {
+        fmt("kernel void drjit_^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^(\n"
+            "    constant Params& params [[buffer(0)]],\n"
+            "    uint r0 [[thread_position_in_grid]]) {\n");
+    }
 
     // Load the call-data base pointer once, shared by every call's dispatch in
     // this kernel. The args index is the parameter index minus one (the leading

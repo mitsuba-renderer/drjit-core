@@ -72,3 +72,8 @@ extern uint32_t jitc_coop_vec_outer_product_accum(uint32_t target, uint32_t size
                                                   uint32_t a, uint32_t b);
 
 extern uint32_t jitc_coop_vec_cast(uint32_t index, VarType vt);
+
+/// Extended descriptor for CoopVecOuterProductAccum preserving trace-time FastMath
+struct CoopVecOuterProductDescr : MatrixDescr {
+    bool fast_math = false;
+};
