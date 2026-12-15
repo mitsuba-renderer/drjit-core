@@ -59,6 +59,22 @@ extern void *jitc_malloc(JitBackend backend, size_t size,
 /// Release the given pointer
 extern void jitc_free(void *ptr);
 
+/// RAII guard releasing a JIT allocation on scope exit (noexcept-safe)
+struct ScopedJitFree {
+    void *ptr = nullptr;
+    explicit ScopedJitFree(void *p = nullptr) : ptr(p) {}
+    ~ScopedJitFree() {
+        if (ptr) {
+            try {
+                jitc_free(ptr);
+            } catch (...) {
+            }
+        }
+    }
+    ScopedJitFree(const ScopedJitFree &) = delete;
+    ScopedJitFree &operator=(const ScopedJitFree &) = delete;
+};
+
 /// Return a no-longer-used allocation ``(info, ptr)`` to the free list. Safe to
 /// call from a GPU completion handler.
 extern void jitc_malloc_release(AllocInfo info, void *ptr);

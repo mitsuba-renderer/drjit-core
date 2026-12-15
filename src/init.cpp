@@ -617,6 +617,14 @@ void jitc_sync_device() {
                 jitc_sync_thread(ts_2);
         }
     }
+
+#if defined(DRJIT_ENABLE_METAL)
+    if (tl.ts_metal) {
+        jitc_sync_thread(tl.ts_metal);
+        unlock_guard guard(state.lock);
+        jitc_metal_sync_devices();
+    }
+#endif
 }
 
 /// Wait for all computation on *all devices* to finish

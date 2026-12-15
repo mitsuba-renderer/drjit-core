@@ -179,23 +179,14 @@ bool jitc_all(JitBackend backend, uint8_t *values, uint32_t size) {
     else
         tmp = buf;
 
+    ScopedJitFree guard(is_gpu ? tmp : nullptr);
+
     jitc_all_async_4(backend, values, size, tmp);
-    try {
-        jitc_sync_thread(thread_state(backend));
-    } catch (...) {
-        if (is_gpu)
-            jitc_free(tmp);
-        throw;
-    }
+    jitc_sync_thread(thread_state(backend));
 
     // The reduction leaves four partials in 'tmp' (4 bools packed per u32)
     // that combine with a final AND.
-    bool result = (tmp[0] & tmp[1] & tmp[2] & tmp[3]) != 0;
-
-    if (is_gpu)
-        jitc_free(tmp);
-
-    return result;
+    return (tmp[0] & tmp[1] & tmp[2] & tmp[3]) != 0;
 }
 
 /// 'Any' reduction for boolean arrays
@@ -207,21 +198,12 @@ bool jitc_any(JitBackend backend, uint8_t *values, uint32_t size) {
     else
         tmp = buf;
 
+    ScopedJitFree guard(is_gpu ? tmp : nullptr);
+
     jitc_any_async_4(backend, values, size, tmp);
-    try {
-        jitc_sync_thread(thread_state(backend));
-    } catch (...) {
-        if (is_gpu)
-            jitc_free(tmp);
-        throw;
-    }
+    jitc_sync_thread(thread_state(backend));
 
-    bool result = (tmp[0] | tmp[1] | tmp[2] | tmp[3]) != 0;
-
-    if (is_gpu)
-        jitc_free(tmp);
-
-    return result;
+    return (tmp[0] | tmp[1] | tmp[2] | tmp[3]) != 0;
 }
 
 /// Mask compression

@@ -246,6 +246,7 @@ struct ReplayVariable {
                          "    re-allocating output of size %zu.", dsize);
             if (!dry_run) {
                 jitc_free(data);
+                data = nullptr;
                 data = jitc_malloc(backend, dsize);
             }
         } else {
@@ -319,6 +320,23 @@ int Recording::replay(const uint32_t *replay_inputs, uint32_t *replay_outputs) {
     for (RecordedVariable &rv : recorded_variables) {
         replay_variables.push_back(ReplayVariable(rv));
     }
+
+    // Release allocated temporaries if an operation throws mid-replay
+    struct ReplayCleanup {
+        bool active = true;
+        ~ReplayCleanup() {
+            if (!active || dry_run)
+                return;
+            for (ReplayVariable &rv : replay_variables) {
+                if (rv.init == RecordedVarInit::None && rv.data) {
+                    try {
+                        rv.free();
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    } replay_cleanup;
 
     jitc_log(LogLevel::Debug, "replay(): inputs");
     bool log_debug = unlikely(jitc_log_active(LogLevel::Debug));
@@ -432,6 +450,7 @@ int Recording::replay(const uint32_t *replay_inputs, uint32_t *replay_outputs) {
     if (dry_run)
         return true;
 
+    replay_cleanup.active = false;
     ProfilerPhase profiler(pr_output);
     // Create output variables
     jitc_log(LogLevel::Debug, "replay(): creating outputs");
