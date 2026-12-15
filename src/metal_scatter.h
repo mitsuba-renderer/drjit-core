@@ -20,7 +20,8 @@ enum class ReduceOp : uint32_t;
 /// scalar scatter path). \c values are variable indices.
 extern void jitc_metal_emit_reduce_block(uint32_t n, const uint32_t *values,
                                          const Variable *ptr, const Variable *index,
-                                         ReduceOp op, bool aggregate);
+                                         ReduceOp op, bool aggregate,
+                                         bool fast_math);
 
 /// Emit MSL code for a scatter or scatter-reduce operation.
 extern void jitc_metal_render_scatter(Variable *v);

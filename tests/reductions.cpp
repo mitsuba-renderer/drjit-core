@@ -455,3 +455,76 @@ TEST_ALL_FLOAT_AGNOSTIC(16_mask_reduce_unevaluated) {
         }
     }
 }
+template <JitBackend Backend, typename Float, typename Int32,
+          typename UInt32, typename Mask, template <class> class Array>
+void test17_metal_scatter_reduce_local() {
+    // Verify Metal scatter_reduce(Add, Local) across narrow, wide, padded,
+    // sparse, uniform, grouped, random, distinct, and FastMath=false regimes.
+    const uint32_t N = 4096u;
+    const uint32_t widths[] = { 1u, 4u, 8u, 16u, 32u };
+    const uint32_t pads[]   = { 0u, 0u, 0u, 0u, 5u };
+    uint32_t prev_flags = jit_flags();
+
+    for (int fm = 0; fm < 2; ++fm) {
+        jit_set_flag(JitFlag::FastMath, fm == 0);
+        for (size_t wi = 0; wi < 5; ++wi) {
+            uint32_t C = widths[wi];
+            uint32_t pad = pads[wi];
+            for (int pat = 0; pat < 5; ++pat) {
+                // 0=random dense, 1=random 80%-sparse, 2=uniform, 3=grouped-4, 4=distinct
+                uint32_t M = (pat == 2) ? 1u : (pat == 3 ? N / 4u : (pat == 4 ? N : 128u));
+                std::vector<uint32_t> h_idx(N);
+                std::vector<float> h_val(N);
+                std::vector<float> h_ref(M * C, 2.25f);
+
+                for (uint32_t i = 0; i < N; ++i) {
+                    uint32_t bin = (pat == 2) ? 0u
+                                 : (pat == 3) ? (i / 4u)
+                                 : (pat == 4) ? i
+                                              : ((i * 2654435761u >> 16) % M);
+                    h_idx[i] = bin;
+                    float v = (pat == 1 && ((i % 5) != 0)) ? 0.f : (float) ((i % 7) + 1) * 0.25f;
+                    h_val[i] = v;
+                    for (uint32_t c = 0; c < C - pad; ++c)
+                        h_ref[bin * C + c] += v * (1.f + 0.05f * (float) c);
+                }
+
+                UInt32 idx = UInt32::copy(h_idx.data(), N);
+                Float val = Float::copy(h_val.data(), N);
+                Float dst = full<Float>(2.25f, M * C);
+                dst.eval();
+                Mask mask = full<Mask>(true, N);
+
+                if (C == 1u) {
+                    dst = Float::steal(jit_var_scatter(
+                        dst.index(), val.index(), idx.index(), mask.index(),
+                        ReduceOp::Add, ReduceMode::Local));
+                } else {
+                    std::vector<Float> chs;
+                    std::vector<uint32_t> ptrs(C);
+                    chs.reserve(C);
+                    for (uint32_t c = 0; c < C; ++c) {
+                        if (c >= C - pad)
+                            chs.push_back(Float(0.f));
+                        else
+                            chs.push_back(val * Float(1.f + 0.05f * (float) c));
+                        ptrs[c] = chs.back().index();
+                    }
+                    dst = Float::steal(jit_var_scatter_packet(
+                        C, dst.index(), ptrs.data(), idx.index(), mask.index(),
+                        ReduceOp::Add, ReduceMode::Local));
+                }
+                dst.eval();
+
+                std::vector<float> h_out(M * C);
+                jit_memcpy(Backend, h_out.data(), dst.data(), sizeof(float) * M * C);
+                for (size_t k = 0; k < M * C; ++k) {
+                    float diff = std::abs(h_out[k] - h_ref[k]);
+                    jit_assert(diff <= 1e-3f * std::max(1.f, std::abs(h_ref[k])));
+                }
+            }
+        }
+    }
+    jit_set_flags(prev_flags);
+}
+TEST_REGISTER_METAL(17_metal_scatter_reduce_local, _metal, FloatM)
