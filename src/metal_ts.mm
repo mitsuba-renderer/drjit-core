@@ -54,6 +54,17 @@ const char *metal_error_name(MTLCommandBufferError code) {
     }
 }
 
+const char *metal_encoder_state_name(MTLCommandEncoderErrorState st) {
+    switch (st) {
+        case MTLCommandEncoderErrorStateUnknown:   return "Unknown";
+        case MTLCommandEncoderErrorStateCompleted: return "Completed";
+        case MTLCommandEncoderErrorStateAffected:  return "Affected";
+        case MTLCommandEncoderErrorStatePending:   return "Pending";
+        case MTLCommandEncoderErrorStateFaulted:   return "Faulted";
+        default:                                   return "Unknown";
+    }
+}
+
 std::string metal_format_cb_error(id<MTLCommandBuffer> cb) {
     NSError *err = cb.error;
     NSInteger code = err ? err.code : 0;
@@ -76,7 +87,27 @@ std::string metal_format_cb_error(id<MTLCommandBuffer> cb) {
              "Metal command buffer failed (%s, code=%ld%s): ",
              ename, (long) code, timing);
 
-    return std::string(header) + desc;
+    std::string msg(header);
+    msg += desc;
+
+    if (err && err.userInfo) {
+        NSArray<id<MTLCommandBufferEncoderInfo>> *infos =
+            err.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+        if (infos && infos.count > 0) {
+            msg += " [encoders:";
+            for (id<MTLCommandBufferEncoderInfo> info in infos) {
+                std::string lbl = info.label
+                                      ? std::string(info.label.UTF8String)
+                                      : std::string("<unnamed>");
+                msg += " ";
+                msg += lbl;
+                msg += "=";
+                msg += metal_encoder_state_name(info.errorState);
+            }
+            msg += "]";
+        }
+    }
+    return msg;
 }
 } // namespace
 
@@ -102,7 +133,15 @@ MetalThreadState::~MetalThreadState() {
 void *MetalThreadState::ensure_cmdbuf() {
     if (!metal_cb) {
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) metal_queue;
-        metal_cb = (__bridge_retained void *) [queue commandBuffer];
+        id<MTLCommandBuffer> cb = nil;
+        if (unlikely(jit_flag(JitFlag::Debug))) {
+            MTLCommandBufferDescriptor *desc = [MTLCommandBufferDescriptor new];
+            desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+            cb = [queue commandBufferWithDescriptor:desc];
+        } else {
+            cb = [queue commandBuffer];
+        }
+        metal_cb = (__bridge_retained void *) cb;
     }
     return metal_cb;
 }
@@ -425,7 +464,7 @@ struct ConvertParams {
 // ============================================================================
 
 Task *MetalThreadState::launch(Kernel kernel, KernelKey & /*key*/,
-                               XXH128_hash_t /*hash*/, uint32_t size,
+                               XXH128_hash_t hash, uint32_t size,
                                std::vector<void *> &kernel_params,
                                const std::vector<uint32_t> & /*kernel_param_ids*/,
                                KernelHistoryEntry *kernel_history_entry) {
@@ -436,9 +475,19 @@ Task *MetalThreadState::launch(Kernel kernel, KernelKey & /*key*/,
 
         id<MTLComputePipelineState> pso =
             (__bridge id<MTLComputePipelineState>) kernel.metal.pipeline;
+        bool debug = unlikely(jit_flag(JitFlag::Debug));
+        if (debug)
+            close_encoder();
         id<MTLComputeCommandEncoder> enc =
             (__bridge id<MTLComputeCommandEncoder>)
                 ensure_compute_encoder();
+
+        if (debug) {
+            enc.label = [NSString stringWithFormat:@"drjit_%016llx%016llx (size=%u)",
+                                                   (unsigned long long) hash.high64,
+                                                   (unsigned long long) hash.low64,
+                                                   size];
+        }
 
         [enc setComputePipelineState:pso];
 
@@ -609,6 +658,10 @@ Task *MetalThreadState::launch(Kernel kernel, KernelKey & /*key*/,
             flush(/* wait = */ false);
         }
 
+        // Runs under state.lock / eval_lock, matching CUDA's LaunchBlocking
+        if (unlikely(jit_flag(JitFlag::LaunchBlocking)))
+            flush(/* wait = */ true);
+
         return nullptr;
     }
 }
@@ -673,23 +726,18 @@ void MetalThreadState::memcpy(void *dst, const void *src, size_t size) {
         // Exactly one endpoint is host memory: stage through a Shared buffer
         // and wait. (jitc_var_mem_copy() handles the asynchronous upload path.)
         void *staging = jitc_malloc(JitBackend::Metal, size, /*shared=*/true);
-        try {
-            if (!src_dev) {
-                // Host -> device upload.
-                std::memcpy(staging, src, size);
-                memcpy_async(dst, staging, size);
-                flush(/* wait = */ true);
-            } else {
-                // Device -> host readback.
-                memcpy_async(staging, src, size);
-                flush(/* wait = */ true);
-                std::memcpy(dst, staging, size);
-            }
-        } catch (...) {
-            jitc_free(staging);
-            throw;
+        ScopedJitFree staging_guard(staging);
+        if (!src_dev) {
+            // Host -> device upload.
+            std::memcpy(staging, src, size);
+            memcpy_async(dst, staging, size);
+            flush(/* wait = */ true);
+        } else {
+            // Device -> host readback.
+            memcpy_async(staging, src, size);
+            flush(/* wait = */ true);
+            std::memcpy(dst, staging, size);
         }
-        jitc_free(staging);
     }
 }
 
@@ -788,8 +836,11 @@ void MetalThreadState::block_reduce(VarType vt, ReduceOp op, uint32_t size,
         // Multi-chunk blocks produce per-chunk partial results that a
         // recursive invocation reduces to the final output
         void *dst = out;
-        if (chunks_per_block > 1)
+        ScopedJitFree dst_guard;
+        if (chunks_per_block > 1) {
             dst = jitc_malloc(JitBackend::Metal, (size_t) chunk_count * tsize);
+            dst_guard.ptr = dst;
+        }
 
         BlockReduceParams params;
         id<MTLBuffer> in_buf = metal_resolve(in, &params.in);
@@ -825,7 +876,6 @@ void MetalThreadState::block_reduce(VarType vt, ReduceOp op, uint32_t size,
         if (chunks_per_block > 1) {
             // Reduce the per-chunk partial results (recursion depth <= 2)
             block_reduce(vt, op, chunk_count, chunks_per_block, dst, out);
-            jitc_free(dst);
         }
     }
 }
@@ -904,6 +954,7 @@ static void metal_block_prefix_reduce(MetalThreadState *ts, VarType vt,
     // recursive invocation. The totals/prefixes are kept in the accumulator
     // type ``vta``.
     void *temp = nullptr;
+    ScopedJitFree temp_guard;
     if (chunks_per_block > 1) {
         id<MTLComputePipelineState> red_pso = metal_reduce_pipeline(
             ts->device,
@@ -916,6 +967,7 @@ static void metal_block_prefix_reduce(MetalThreadState *ts, VarType vt,
 
         temp = jitc_malloc(JitBackend::Metal,
                            (size_t) chunk_count * type_size[(int) vta]);
+        temp_guard.ptr = temp;
 
         BlockReduceParams rparams;
         id<MTLBuffer> in_buf = metal_resolve(in, &rparams.in);
@@ -961,9 +1013,6 @@ static void metal_block_prefix_reduce(MetalThreadState *ts, VarType vt,
                            { temp_buf, MTLResourceUsageRead }},
                           MTLSizeMake(chunks_per_block, block_count, 1),
                           tg_width);
-
-    if (temp)
-        jitc_free(temp);
 }
 
 void MetalThreadState::block_prefix_reduce(VarType vt, ReduceOp op,
@@ -1031,9 +1080,12 @@ void MetalThreadState::reduce_dot(VarType vt, const void *ptr_1,
                  type_name[(int) vt], size, chunk_count);
 
         void *dst = out;
-        if (chunk_count > 1)
+        ScopedJitFree dst_guard;
+        if (chunk_count > 1) {
             dst = jitc_malloc(JitBackend::Metal,
                               (size_t) chunk_count * type_size[(int) vt]);
+            dst_guard.ptr = dst;
+        }
 
         ReduceDotParams params;
         id<MTLBuffer> in1_buf = metal_resolve(ptr_1, &params.in1);
@@ -1051,7 +1103,6 @@ void MetalThreadState::reduce_dot(VarType vt, const void *ptr_1,
 
         if (chunk_count > 1) {
             block_reduce(vt, ReduceOp::Add, chunk_count, chunk_count, dst, out);
-            jitc_free(dst);
         }
     }
 }
@@ -1239,8 +1290,10 @@ uint32_t MetalThreadState::compress(const uint8_t *in, uint32_t size,
         // prefix entry is the total count.
         void *prefix = jitc_malloc(JitBackend::Metal,
                                    (size_t) size * sizeof(uint32_t));
+        ScopedJitFree prefix_guard(prefix);
         void *count = jitc_malloc(JitBackend::Metal, sizeof(uint32_t),
                                   /*shared=*/true);
+        ScopedJitFree count_guard(count);
 
         metal_block_prefix_reduce(this, VarType::UInt8, VarType::UInt32,
                                   ReduceOp::Add, size, /* block_size = */ size,
@@ -1264,16 +1317,9 @@ uint32_t MetalThreadState::compress(const uint8_t *in, uint32_t size,
         // stage it in the shared 'count' allocation for host readback
         memcpy_async(count, (uint8_t *) prefix + (size_t) (size - 1) * 4, 4);
 
-        jitc_free(prefix);
         hist.record(); // capture timing before the synchronizing flush below
-        try {
-            flush(/* wait = */ true);
-        } catch (...) {
-            jitc_free(count);
-            throw;
-        }
+        flush(/* wait = */ true);
         uint32_t result = *(uint32_t *) count;
-        jitc_free(count);
         return result;
     }
 }
@@ -1289,8 +1335,8 @@ static void metal_mkperm_detect_offsets(MetalThreadState *ts, void *buckets,
                                         void **counter_out) {
     void *counter = jitc_malloc(JitBackend::Metal, sizeof(uint32_t),
                                 /*shared=*/true);
+    ScopedJitFree counter_guard(counter);
     *(uint32_t *) counter = 0;
-    *counter_out = counter;
 
     MkpermOffsetsParams params;
     id<MTLBuffer> buckets_buf = metal_resolve(buckets, &params.buckets);
@@ -1306,6 +1352,9 @@ static void metal_mkperm_detect_offsets(MetalThreadState *ts, void *buckets,
          { offsets_buf, MTLResourceUsageWrite },
          { counter_buf, MTLResourceUsageRead | MTLResourceUsageWrite }},
         bucket_count);
+
+    counter_guard.ptr = nullptr;
+    *counter_out = counter;
 }
 
 /// Shared mkperm epilogue: release the histogram, record kernel history,
@@ -1318,15 +1367,10 @@ static uint32_t metal_mkperm_finish(MetalThreadState *ts,
                                     void *counter) {
     // 'buckets' frees on completion of the command buffer just encoded
     // (its last reader), so block only when results go back to the host.
+    ScopedJitFree counter_guard(counter);
     jitc_free(buckets);
     hist.record();
-    try {
-        ts->flush(/* wait = */ offsets != nullptr);
-    } catch (...) {
-        if (counter)
-            jitc_free(counter);
-        throw;
-    }
+    ts->flush(/* wait = */ offsets != nullptr);
 
     uint32_t unique_count = 0;
     if (offsets) {
@@ -1334,8 +1378,6 @@ static uint32_t metal_mkperm_finish(MetalThreadState *ts,
         offsets[4 * bucket_count] = unique_count;
     }
 
-    if (counter)
-        jitc_free(counter);
     return unique_count;
 }
 
@@ -1405,6 +1447,7 @@ uint32_t MetalThreadState::block_mkperm(const uint32_t *values, uint32_t size,
 
             void *buckets =
                 jitc_malloc(JitBackend::Metal, (size_t) total_cells * 4u);
+            ScopedJitFree buckets_guard(buckets);
 
             MkpermTinyParams tp;
             id<MTLBuffer> values_buf = metal_resolve(values, &tp.values);
@@ -1434,9 +1477,12 @@ uint32_t MetalThreadState::block_mkperm(const uint32_t *values, uint32_t size,
             // The bucket-major layout puts bucket b's base at buckets[b*rows],
             // so the detector strides by rows_per_group.
             void *counter = nullptr;
-            if (offsets)
+            ScopedJitFree counter_guard;
+            if (offsets) {
                 metal_mkperm_detect_offsets(this, buckets, bucket_count, size,
                                             rows_per_group, offsets, &counter);
+                counter_guard.ptr = counter;
+            }
 
             // Phase 4: scatter the permutation
             id<MTLBuffer> perm_buf = metal_resolve(perm, &tp.perm);
@@ -1448,6 +1494,8 @@ uint32_t MetalThreadState::block_mkperm(const uint32_t *values, uint32_t size,
                  { perm_buf, MTLResourceUsageWrite }},
                 grid, thread_count, shared_bytes);
 
+            buckets_guard.ptr = nullptr;
+            counter_guard.ptr = nullptr;
             return metal_mkperm_finish(this, hist, buckets, bucket_count,
                                        offsets, counter);
         }
@@ -1472,6 +1520,7 @@ uint32_t MetalThreadState::block_mkperm(const uint32_t *values, uint32_t size,
         // Allocate the histogram and zero it via a blit fill
         uint32_t bucket_bytes = bucket_count * sizeof(uint32_t);
         void *buckets = jitc_malloc(JitBackend::Metal, bucket_bytes);
+        ScopedJitFree buckets_guard(buckets);
         {
             size_t off = 0;
             id<MTLBuffer> bb =
@@ -1499,10 +1548,13 @@ uint32_t MetalThreadState::block_mkperm(const uint32_t *values, uint32_t size,
 
         // Phase 2.5 (optional): Detect non-empty buckets
         void *counter = nullptr;
-        if (offsets)
+        ScopedJitFree counter_guard;
+        if (offsets) {
             metal_mkperm_detect_offsets(this, buckets, bucket_count, size,
                                         /* row_stride = */ 1, offsets,
                                         &counter);
+            counter_guard.ptr = counter;
+        }
 
         // Phase 3: Scatter indices using atomics on the prefix-summed histogram
         id<MTLBuffer> perm_buf = metal_resolve(perm, &params.perm);
@@ -1514,6 +1566,8 @@ uint32_t MetalThreadState::block_mkperm(const uint32_t *values, uint32_t size,
              { perm_buf, MTLResourceUsageWrite }},
             size);
 
+        buckets_guard.ptr = nullptr;
+        counter_guard.ptr = nullptr;
         return metal_mkperm_finish(this, hist, buckets, bucket_count,
                                    offsets, counter);
     }

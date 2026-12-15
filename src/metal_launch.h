@@ -54,8 +54,13 @@ template <typename Params>
 id<MTLComputeCommandEncoder>
 metal_encode(MetalThreadState *ts, id<MTLComputePipelineState> pso,
              const Params &params, std::initializer_list<MetalUse> uses) {
+    bool debug = unlikely(jit_flag(JitFlag::Debug));
+    if (debug)
+        ts->close_encoder();
     id<MTLComputeCommandEncoder> enc =
         (__bridge id<MTLComputeCommandEncoder>) ts->ensure_compute_encoder();
+    if (debug)
+        enc.label = pso.label ? pso.label : @"drjit_util";
     [enc setComputePipelineState:pso];
     [enc setBytes:&params length:sizeof(Params) atIndex:0];
     for (const MetalUse &u : uses) {
@@ -77,6 +82,8 @@ void metal_dispatch_threads(MetalThreadState *ts,
                            round_pow2(n_threads));
     [enc dispatchThreads:MTLSizeMake(n_threads, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    if (unlikely(jit_flag(JitFlag::LaunchBlocking)))
+        ts->flush(/* wait = */ true);
 }
 
 /// Encode a dispatch of ``grid`` threadgroups of ``tg_width`` threads,
@@ -93,4 +100,6 @@ void metal_dispatch_groups(MetalThreadState *ts,
         [enc setThreadgroupMemoryLength:tg_mem atIndex:0];
     [enc dispatchThreadgroups:grid
         threadsPerThreadgroup:MTLSizeMake(tg_width, 1, 1)];
+    if (unlikely(jit_flag(JitFlag::LaunchBlocking)))
+        ts->flush(/* wait = */ true);
 }
