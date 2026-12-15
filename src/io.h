@@ -148,9 +148,6 @@ enum class CacheKind : uint32_t {
     /// Metal library image produced by the MSL front end
     MetalLibrary,
 
-    /// Metal binary archive holding one callable's device-specialized code
-    MetalFunction,
-
     /// Metal binary archive holding a kernel's pipeline
     MetalPipeline
 };
