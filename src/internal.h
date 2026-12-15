@@ -882,10 +882,6 @@ struct ThreadStateBase {
     /// A id<MTLCommandBuffer> with pending work
     void *metal_cb = nullptr;
 
-    /// Most recently committed command buffer; may still be in flight. Signals
-    /// outstanding GPU work when deciding whether to defer a free.
-    void *metal_last_cb = nullptr;
-
     /// Current Metal command encoder and its kind
     void *metal_encoder = nullptr;
     MetalEncoderKind metal_encoder_kind = MetalEncoderKind::None;
@@ -1535,12 +1531,11 @@ struct EventData {
 #endif
         Task* llvm_task;
 #if defined(DRJIT_ENABLE_METAL)
-        // For Metal we store a (id<MTLSharedEvent>, value) pair encoded into
-        // two 64-bit slots. The pointer is held in metal_event and the
-        // monotonic counter associated with the recorded signal/wait is in
-        // metal_value.
+        // Metal shared event, monotonic signal value, and the command buffer
+        // that encodes the most recent signal.
         struct {
             void *metal_event;
+            void *metal_cb;
             uint64_t metal_value;
         };
 #endif
@@ -1556,6 +1551,7 @@ struct EventData {
 #if defined(DRJIT_ENABLE_METAL)
         if (jitc_is_metal(backend)) {
             metal_event = nullptr;
+            metal_cb = nullptr;
             metal_value = 0;
         }
         else

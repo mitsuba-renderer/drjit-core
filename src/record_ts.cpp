@@ -135,6 +135,9 @@
 #include "profile.h"
 #include "util.h"
 #include "var.h"
+#if defined(DRJIT_ENABLE_METAL)
+#  include "metal.h"
+#endif
 
 const char *op_type_name[(int) OpType::Count]{
     "Barrier",        "KernelLaunch",      "MemsetAsync",          "Expand",
@@ -2938,6 +2941,11 @@ void jitc_freeze_replay(Recording *recording, const uint32_t *inputs,
         tsr->recording_mode = KernelRecordingMode::Replayed;
     }
     try {
+#if defined(DRJIT_ENABLE_METAL)
+        if (jitc_is_metal(recording->backend))
+            jitc_metal_check_error(thread_state(recording->backend),
+                                   "jit_freeze_replay");
+#endif
         recording->replay(inputs, outputs);
     } catch (const std::exception &) {
         if (record_kernel_history)

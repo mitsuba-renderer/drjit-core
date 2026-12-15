@@ -145,9 +145,9 @@ void jitc_shutdown(int light) {
         }
 #endif
 #if defined(DRJIT_ENABLE_METAL)
-        if (jitc_is_metal(ts->backend)) {
-            jitc_metal_sync(ts);
-        }
+        // All worker threads are idle at shutdown; warn rather than throw
+        if (jitc_is_metal(ts->backend))
+            jitc_metal_sync(ts, /* raise_on_error = */ false);
 #endif
         if (!ts->mask_stack.empty() && state.leak_warnings)
             jitc_log(Warn, "jit_shutdown(): leaked %zu active masks!",
