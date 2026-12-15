@@ -960,6 +960,12 @@ void jitc_eval(ThreadState *ts) {
     if (!ts || (ts->scheduled.empty() && ts->side_effects.empty()))
         return;
 
+#if defined(DRJIT_ENABLE_METAL)
+    // Fail fast before consuming queued work if a prior Metal CB already aborted
+    if (jitc_is_metal(ts->backend))
+        jitc_metal_check_error(ts, "jit_eval");
+#endif
+
     ProfilerPhase profiler(profiler_region_eval);
 
     /* The function 'jitc_eval()' modifies several global data structures

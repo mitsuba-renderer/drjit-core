@@ -42,7 +42,13 @@ extern void jitc_metal_profile_start();
 extern void jitc_metal_profile_stop();
 
 /// Wait for all Metal work submitted on the current thread to complete.
-extern void jitc_metal_sync(ThreadState *ts);
+extern void jitc_metal_sync(ThreadState *ts, bool raise_on_error = true);
+
+/// Poll completed Metal command buffers on ``ts`` and raise on error.
+extern void jitc_metal_check_error(ThreadState *ts, const char *caller);
+
+/// Raise if a completed ``id<MTLCommandBuffer>`` failed.
+extern void jitc_metal_check_cb(void *cb, const char *caller);
 
 /// Submit the current thread's pending command buffer without waiting for it.
 extern void jitc_metal_flush(ThreadState *ts);

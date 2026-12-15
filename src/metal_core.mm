@@ -1108,7 +1108,8 @@ float jitc_metal_history_wait(void *cb_ptr) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) cb_ptr;
         [cb waitUntilCompleted];
-        return (float) ((cb.GPUEndTime - cb.GPUStartTime) * 1000);
+        double elapsed = cb.GPUEndTime - cb.GPUStartTime;
+        return elapsed > 0.0 ? (float) (elapsed * 1000.0) : 0.0f;
     }
 }
 
@@ -1205,8 +1206,15 @@ void jitc_metal_format(const char *src, size_t n, StringBuffer &out) {
 }
 
 /// Flush the thread's pending command buffer and wait for the GPU to finish
-void jitc_metal_sync(ThreadState *ts) {
-    ((MetalThreadState *) ts->actual_state())->flush(/* wait = */ true);
+void jitc_metal_sync(ThreadState *ts, bool raise_on_error) {
+    ((MetalThreadState *) ts->actual_state())
+        ->flush(/* wait = */ true, raise_on_error);
+}
+
+/// Poll completed command buffers on the current thread and raise on error
+void jitc_metal_check_error(ThreadState *ts, const char *caller) {
+    ((MetalThreadState *) ts->actual_state())
+        ->check_error(caller, /* raise_on_error = */ true);
 }
 
 /// Submit the thread's pending command buffer to the GPU without waiting
@@ -1223,6 +1231,7 @@ void jitc_metal_sync_devices() {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             [cb commit];
             [cb waitUntilCompleted];
+            jitc_metal_check_cb((__bridge void *) cb, "jit_sync_device");
         }
     }
 }
