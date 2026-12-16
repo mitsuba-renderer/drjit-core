@@ -396,3 +396,32 @@ TEST_ALL(20_eval_exception_rollback_partial) {
     a.eval();
     jit_assert(all(eq(a, arange<UInt32>(2 * n) + 5)));
 }
+
+template <template <class> class Array, typename T>
+static void check_minmax_signed(ReduceOp op, ReduceMode mode) {
+    using Value = Array<T>;
+    Value target(T(-1000), T(-1000));
+    uint32_t result = jit_var_scatter(
+        target.index(), Value(T(-3), T(7)).index(),
+        Array<uint32_t>(0, 1).index(), Array<bool>(true).index(), op, mode);
+    target = Value::steal(result);
+    const char *ref = op == ReduceOp::Max ? "[-3, 7]" : "[-1000, -1000]";
+    if (strcmp(target.str(), ref) != 0) {
+        fprintf(stderr, "op=%u, mode=%u: got %s, expected %s\n", (uint32_t) op,
+                (uint32_t) mode, target.str(), ref);
+        jit_assert(false);
+    }
+}
+
+TEST_CUDA(21_scatter_reduce_minmax_signed) {
+    /* OptiX compiles signed 'red.global.{min,max}' atomics as unsigned ones,
+       which affects integer and (emulated) floating point min/max reductions */
+    for (ReduceOp op : { ReduceOp::Min, ReduceOp::Max }) {
+        for (ReduceMode mode : { ReduceMode::Direct, ReduceMode::Local }) {
+            check_minmax_signed<Array, int32_t>(op, mode);
+            check_minmax_signed<Array, int64_t>(op, mode);
+            check_minmax_signed<Array, float>(op, mode);
+            check_minmax_signed<Array, double>(op, mode);
+        }
+    }
+}
