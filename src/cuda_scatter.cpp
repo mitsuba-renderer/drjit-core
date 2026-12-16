@@ -70,38 +70,58 @@ static void jitc_cuda_emit_warp_match(uint32_t shiftamt) {
         shiftamt);
 }
 
-/// NVIDIA hardware lacks floating point min/max atomics, emulate them
+/// NVIDIA hardware lacks floating point min/max atomics, emulate them. OptiX
+/// kernels also send signed integer min/max atomics through this code path
+/// (see ``jitc_cuda_render_atomic_minmax()``), so only call this during codegen.
 bool jitc_cuda_atomic_minmax_emulated(VarType vt, ReduceOp op) {
-    return (vt == VarType::Float32 || vt == VarType::Float64) &&
-           (op == ReduceOp::Min || op == ReduceOp::Max);
+    if (op != ReduceOp::Min && op != ReduceOp::Max)
+        return false;
+    return vt == VarType::Float32 || vt == VarType::Float64 ||
+           (uses_optix && (vt == VarType::Int32 || vt == VarType::Int64));
 }
 
 /// Declare the temporaries used by ``jitc_cuda_render_atomic_minmax``
 void jitc_cuda_declare_atomic_minmax(VarType vt) {
-    fmt("        .reg .$s %red_val;\n"
-        "        .reg .pred %red_pos, %red_neg;\n",
-        vt == VarType::Float64 ? "b64" : "b32");
+    fmt("        .reg .$s %red_val$s;\n",
+        type_size[(int) vt] == 8 ? "b64" : "b32",
+        uses_optix ? ", %red_out" : "");
+    if (jitc_is_float(vt))
+        put("        .reg .pred %red_pos, %red_neg;\n");
 }
 
 /// Reduce the float min/max atomic ``[%rd3+offset] <op>= %red_val`` to an
 /// integer one, exploiting that IEEE-754 bit patterns order like signed
 /// integers when non-negative, and like unsigned integers in reverse
 /// otherwise. If ``leader`` is set, the reduction is predicated on ``%leader``.
+///
+/// OptiX (observed with OptiX 9.0, driver R580) compiles the signed reductions
+/// ``red.{min,max}.{s32,s64}`` as unsigned ones, but not the equivalent
+/// ``atom`` instructions. OptiX kernels therefore use ``atom``, also for
+/// signed integer min/max atomics.
 void jitc_cuda_render_atomic_minmax(VarType vt, ReduceOp op, uint32_t offset,
                                     bool leader) {
-    bool is64 = vt == VarType::Float64;
-    const char *st  = is64 ? "s64" : "s32",
-               *ut  = is64 ? "u64" : "u32",
-               *bop = leader ? ".and" : "",
-               *arg = leader ? ", %leader" : "";
+    bool is64 = type_size[(int) vt] == 8;
+    const char *st   = is64 ? "s64" : "s32",
+               *ut   = is64 ? "u64" : "u32",
+               *bop  = leader ? ".and" : "",
+               *arg  = leader ? ", %leader" : "",
+               *sred = uses_optix ? "atom" : "red",
+               *sout = uses_optix ? "%red_out, " : "";
+
+    if (!jitc_is_float(vt)) {
+        fmt("        $s$s.global.$s.$s $s[%rd3+$u], %red_val;\n",
+            leader ? "@%leader " : "", sred, cuda_reduce_op_name[(int) op],
+            st, sout, offset);
+        return;
+    }
 
     fmt("        setp.ge$s.$s %red_pos, %red_val, 0$s;\n"
         "        setp.lt$s.$s %red_neg, %red_val, 0$s;\n"
-        "        @%red_pos red.global.$s.$s [%rd3+$u], %red_val;\n"
+        "        @%red_pos $s.global.$s.$s $s[%rd3+$u], %red_val;\n"
         "        @%red_neg red.global.$s.$s [%rd3+$u], %red_val;\n",
         bop, st, arg,
         bop, st, arg,
-        op == ReduceOp::Min ? "min" : "max", st, offset,
+        sred, op == ReduceOp::Min ? "min" : "max", st, sout, offset,
         op == ReduceOp::Min ? "max" : "min", ut, offset);
 }
 
@@ -206,7 +226,7 @@ static void jitc_cuda_emit_peer_reduce(uint32_t n, const char *tp,
 /// Uses packet atomics if ``use_packet_atomics`` is set.
 static void jitc_cuda_emit_leader_atomics(uint32_t n, VarType vt, const char *tp,
                                           ReduceOp op, bool use_packet_atomics) {
-    // Emulated float min/max atomics have no vectorized counterpart
+    // Emulated min/max atomics have no vectorized counterpart
     bool emulated = jitc_cuda_atomic_minmax_emulated(vt, op);
     const char *op_name = cuda_reduce_op_name[(int) op];
     uint32_t tsize = type_size[(int) vt];
