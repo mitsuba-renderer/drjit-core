@@ -2211,6 +2211,7 @@ extern JIT_EXPORT uint32_t jit_var_reduce_dot(uint32_t index_1,
                                               uint32_t index_2);
 
 /// Compute an exclusive (exclusive == 1) or inclusive (exclusive == 0) blocked prefix sum (asynchronous)
+/// A block size of zero refers to the entire array, see \ref jit_block_prefix_reduce()
 extern JIT_EXPORT uint32_t jit_var_block_prefix_reduce(JIT_ENUM ReduceOp op,
                                                        uint32_t index,
                                                        uint32_t block_size,
@@ -2289,8 +2290,9 @@ extern JIT_EXPORT void jit_reduce(JIT_ENUM JitBackend backend, JIT_ENUM VarType 
  * and writes the result to to \c out. For example, sum-reducing <tt>a, b, c, d,
  * e, f</tt> with <tt>block_size == 2</tt> produces <tt>a+b, c+d, e+f</tt>.
  *
- * By setting <tt>block_size == size</tt>, the function reduces the entire
- * array.
+ * Set <tt>block_size</tt> to zero to reduce the entire array. When recording a
+ * frozen function, the block then adapts to the array size of each replay,
+ * whereas a nonzero block size remains fixed.
  *
  * It is legal for \c size to be *indivisible* by \c block_size, in which case
  * the reduction over the last block considers fewer elements.
@@ -2416,8 +2418,9 @@ extern JIT_EXPORT uint32_t jit_var_batched_gemm(uint32_t A, uint32_t B,
  * Both exclusive and inclusive variants are supported. If desired, the
  * reduction can be performed in-place (i.e., <tt>out == in</tt>).
  *
- * By setting <tt>block_size == size</tt>, the function reduces the entire
- * array.
+ * Set <tt>block_size</tt> to zero to reduce the entire array. When recording a
+ * frozen function, the block then adapts to the array size of each replay,
+ * whereas a nonzero block size remains fixed.
  *
  * It is legal for \c size to be *indivisible* by \c block_size, in which case
  * the reduction over the last block considers fewer elements.
@@ -2463,8 +2466,9 @@ extern JIT_EXPORT uint32_t jit_compress(JIT_ENUM JitBackend backend, const uint8
  *
  * The operation independently sorts each contiguous group of \c block_size
  * elements. The last group may be smaller if \c size is not a multiple of
- * \c block_size. Pass <tt>block_size == size</tt> to sort the entire array
- * as a single group.
+ * \c block_size. Set \c block_size to zero to sort the entire array as a
+ * single group. When recording a frozen function, the group then adapts to the
+ * array size of each replay, whereas a nonzero block size remains fixed.
  *
  * The "tiny" variant (bucket_count * warps_per_block fits in shared memory)
  * produces a stable permutation. Other variants are stable within groups of
@@ -2482,7 +2486,7 @@ extern JIT_EXPORT uint32_t jit_compress(JIT_ENUM JitBackend backend, const uint8
  *     quadruples <tt>(index, start, size, unused)<tt> where \c index is the
  *     bucket index, and \c start and \c end specify the associated entries of
  *     the \c perm array. The 'unused' field is padding for 16 byte alignment.
- *     Only valid when <tt>block_size == size</tt>.
+ *     Only valid when sorting the entire array as a single group.
  *
  * \return
  *     When \c offsets != NULL, the function returns the number of unique

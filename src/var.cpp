@@ -2847,9 +2847,6 @@ uint64_t jitc_reduce_identity(VarType vt, ReduceOp op) {
 
 uint32_t jitc_var_reduce(JitBackend backend, VarType vt, ReduceOp op,
                          uint32_t index) {
-    if (unlikely(op == ReduceOp::And || op == ReduceOp::Or))
-        jitc_raise("jit_var_reduce(): does not support And/Or operation!");
-
     if (unlikely(index == 0)) {
         if (backend == JitBackend::None || vt == VarType::Void)
             jitc_raise("jit_var_reduce(): missing backend/type information!");
@@ -2899,7 +2896,7 @@ uint32_t jitc_var_reduce(JitBackend backend, VarType vt, ReduceOp op,
     uint32_t size = v->size;
 
     void *data = jitc_malloc(backend, (size_t) type_size[(int) vt]);
-    jitc_block_reduce(backend, vt, op, size, size, values, data);
+    jitc_block_reduce(backend, vt, op, size, 0, values, data);
 
     return jitc_var_mem_map(backend, vt, data, 1, 1);
 }
@@ -3012,18 +3009,20 @@ uint32_t jitc_var_block_prefix_reduce(ReduceOp op,
     uint32_t size = v->size;
 
     if (v->is_literal()) {
+        uint32_t period = block_size == 0 ? size : block_size;
+
         if (op == ReduceOp::Max || op == ReduceOp::Min) {
             jitc_var_inc_ref(index);
             return index;
         } else if (op == ReduceOp::Add) {
             Ref ctr = steal(jitc_var_counter(backend, size, true));
-            if (block_size != size) {
-                Ref bsize = steal(jitc_var_u32(backend, block_size));
+            if (period != size) {
+                Ref bsize = steal(jitc_var_u32(backend, period));
                 ctr = steal(jitc_var_mod(ctr, bsize));
             }
 
             if (reverse) {
-                Ref size_v = steal(jitc_var_u32(backend, block_size - 1));
+                Ref size_v = steal(jitc_var_u32(backend, period - 1));
                 ctr = steal(jitc_var_sub(size_v, ctr));
             }
 

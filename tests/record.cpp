@@ -293,10 +293,10 @@ TEST_ALL(12_block_mkperm) {
             jit_var_mem_map(Backend, VarType::UInt32, perm, size, 1));
     };
 
-    // Single-block (block_size == size) across varying widths
+    // Entire array (block_size == 0) across varying widths
     auto full_sort = [mkperm](UInt32 x) {
         UInt32 keys = (x * 5 + 3) % n_buckets;
-        UInt32 perm = mkperm(keys, (uint32_t) x.size(), n_buckets);
+        UInt32 perm = mkperm(keys, 0, n_buckets);
         return gather<UInt32>(keys, perm);
     };
 
@@ -322,5 +322,31 @@ TEST_ALL(12_block_mkperm) {
         auto res = frozen_blocks(x);
         auto ref = block_sort(x);
         jit_assert(all(eq(res, ref)));
+    }
+}
+
+/**
+ * Tests that a zero block size adapts to the input when replaying, whereas a
+ * nonzero block size remains fixed even if the recording had a single block.
+ */
+TEST_ALL(13_block_size) {
+    auto func = [](UInt32 x) {
+        return std::make_tuple(block_prefix_sum(x, 0),
+                               block_prefix_sum(x, 6),
+                               block_sum(x, 6),
+                               hsum(x));
+    };
+
+    FrozenFunction frozen(Backend, func);
+    for (uint32_t n : { 6u, 12u, 30u, 6u }) {
+        auto x = arange<UInt32>(n) + 1;
+        auto res = frozen(x);
+        auto ref = func(x);
+
+        jit_assert(std::get<2>(res).size() == n / 6);
+        jit_assert(all(eq(std::get<0>(res), std::get<0>(ref))));
+        jit_assert(all(eq(std::get<1>(res), std::get<1>(ref))));
+        jit_assert(all(eq(std::get<2>(res), std::get<2>(ref))));
+        jit_assert(all(eq(std::get<3>(res), std::get<3>(ref))));
     }
 }

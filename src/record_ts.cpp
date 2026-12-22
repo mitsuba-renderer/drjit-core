@@ -1380,7 +1380,8 @@ int Recording::replay_block_reduce_bool(Operation &op) {
     ReplayVariable &in_var = replay_variables[in_info.slot];
     ReplayVariable &out_var = replay_variables[out_info.slot];
 
-    out_var.alloc(backend, 1, VarType::Bool);
+    // The output consists of 4 partial results that the caller must combine
+    out_var.alloc(backend, 4, VarType::Bool);
 
     uint32_t size = in_var.size(VarType::Bool);
 
@@ -1681,7 +1682,7 @@ int Recording::replay_block_mkperm(Operation &op) {
     uint32_t size         = values_var.size(values_info.vtype);
     uint32_t bucket_count = op.block_mkperm.bucket_count;
     uint32_t block_size   = op.block_mkperm.block_size;
-    if (block_size == op.size)
+    if (block_size == 0)
         block_size = size;
 
     perm_var.alloc(backend, size, perm_info.vtype);
@@ -1761,7 +1762,7 @@ int Recording::replay_block_reduce(Operation &op) {
     uint32_t size = in_var.size(in_info.vtype);
 
     uint32_t block_size = (uint32_t) op.input_size;
-    if (op.input_size == op.size)
+    if (block_size == 0)
         block_size = size;
 
     if ((size % block_size) != 0) {
@@ -1849,7 +1850,7 @@ int Recording::replay_block_prefix_reduce(Operation &op) {
     uint32_t size = in_var.size(in_info.vtype);
 
     uint32_t block_size = (uint32_t) op.input_size;
-    if (op.input_size == op.size)
+    if (block_size == 0)
         block_size = size;
 
     if ((size % block_size) != 0) {

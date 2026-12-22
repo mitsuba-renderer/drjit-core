@@ -319,7 +319,12 @@ void LLVMThreadState::block_reduce(VarType vt, ReduceOp op, uint32_t size,
     uint32_t tsize = type_size[(int) vt];
     if (size == 0) {
         return;
-    } else if (block_size == 0 || block_size > size) {
+    }
+
+    if (block_size == 0)
+        block_size = size;
+
+    if (block_size > size) {
         jitc_raise(
             "jit_block_reduce(): invalid block size (size=%u, block_size=%u)!",
             size, block_size);
@@ -407,7 +412,12 @@ void LLVMThreadState::block_prefix_reduce(VarType vt, ReduceOp op,
     uint32_t tsize = type_size[(int) vt];
     if (size == 0) {
         return;
-    } else if (block_size == 0 || block_size > size) {
+    }
+
+    if (block_size == 0)
+        block_size = size;
+
+    if (block_size > size) {
         jitc_raise(
             "jit_block_prefix_reduce(): invalid block size (size=%u, block_size=%u)!",
             size, block_size);
@@ -841,6 +851,9 @@ uint32_t LLVMThreadState::block_mkperm(const uint32_t *ptr, uint32_t size,
         return 0;
     else if (unlikely(bucket_count == 0))
         jitc_fail("jit_block_mkperm(): bucket_count cannot be zero!");
+
+    if (block_size == 0)
+        block_size = size;
 
     // Number of independent sorting groups
     uint32_t n_blocks = ceil_div(size, block_size);

@@ -598,7 +598,9 @@ void MetalThreadState::block_reduce(VarType vt, ReduceOp op, uint32_t size,
     @autoreleasepool {
         if (size == 0)
             return;
-        if (block_size == 0 || block_size > size)
+        if (block_size == 0)
+            block_size = size;
+        if (block_size > size)
             jitc_raise("jit_block_reduce(): invalid block size "
                        "(size=%u, block_size=%u)!", size, block_size);
 
@@ -827,7 +829,9 @@ void MetalThreadState::block_prefix_reduce(VarType vt, ReduceOp op,
     @autoreleasepool {
         if (size == 0)
             return;
-        if (block_size == 0 || block_size > size)
+        if (block_size == 0)
+            block_size = size;
+        if (block_size > size)
             jitc_raise("jit_block_prefix_reduce(): invalid "
                        "block_size=%u for size=%u.", block_size, size);
 
@@ -1189,6 +1193,8 @@ uint32_t MetalThreadState::block_mkperm(const uint32_t *values, uint32_t size,
         if (size == 0) return 0;
         if (bucket_count == 0)
             jitc_fail("jit_block_mkperm(): bucket_count cannot be zero!");
+        if (block_size == 0)
+            block_size = size;
         const uint32_t warp = metal_simd_width;
 
         // ---- Stable "tiny" path: per-SIMD-group threadgroup histograms ------

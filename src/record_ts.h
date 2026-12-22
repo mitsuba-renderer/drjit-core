@@ -89,8 +89,9 @@ struct Operation {
             bool reverse;
         } prefix_reduce;
 
-        /// Parameters for the block_mkperm operation. These must not
-        /// depend on the width of any variable.
+        /// Parameters for the block_mkperm operation. These must not depend
+        /// on the width of any variable. A block size of zero refers to the
+        /// entire array.
         struct {
             uint32_t bucket_count;
             uint32_t block_size;
@@ -118,7 +119,8 @@ struct Operation {
     size_t size;
 
     /// Records the size of the largest input variable (directly accessed or
-    /// through a pointer if the kernel has no direct inputs).
+    /// through a pointer if the kernel has no direct inputs). Block reductions
+    /// store their block size here, where zero refers to the entire array.
     size_t input_size = 0;
 
     /// Whether this operation is enabled. We might have to disable some

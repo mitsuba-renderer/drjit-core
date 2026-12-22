@@ -41,7 +41,7 @@ void jitc_memcpy_async(JitBackend backend, void *dst, const void *src, size_t si
 
 void jitc_reduce(JitBackend backend, VarType type, ReduceOp op,
                  uint32_t size, const void *in, void *out) {
-    thread_state(backend)->block_reduce(type, op, size, size, in, out);
+    thread_state(backend)->block_reduce(type, op, size, 0, in, out);
 }
 
 /// Reduce over elements within blocks

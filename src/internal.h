@@ -922,7 +922,8 @@ struct ThreadState : public ThreadStateBase {
     virtual void memset_async(void *ptr, uint32_t size, uint32_t isize,
                               const void *src) = 0;
 
-    /// Reduce elements within blocks
+    /// Reduce elements within blocks. In this and the other block operations
+    /// below, ``block_size == 0`` refers to the entire array.
     virtual void block_reduce(VarType vt, ReduceOp op, uint32_t size,
                               uint32_t block_size, const void *in,
                               void *out) = 0;
