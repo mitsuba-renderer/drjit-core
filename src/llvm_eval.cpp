@@ -1771,9 +1771,9 @@ static void jitc_llvm_render_trace(const Variable *v,
             v, offset_tfar);
 
         // Get original mask, to be overwritten at every iteration
-        fmt("    $v_mask_value = load <$w x i32>, ptr $v_in_0_1, align 64\n"
+        fmt("    $v_mask_value = load <$w x i32>, ptr $v_in_0_1, align $u\n"
             "    br label %l$u_check\n",
-            v, v, v->reg_index);
+            v, v, jitc_llvm_max_align, v->reg_index);
 
         // =====================================================
         // 2. Move on to the next instance & check if finished
@@ -1805,7 +1805,7 @@ static void jitc_llvm_render_trace(const Variable *v,
             "    $v_bcast_2 = inttoptr <$w x i64> $v_bcast_1 to <$w x ptr>\n"
             "    $v_active = icmp eq <$w x ptr> $v_scene, $v_bcast_2\n"
             "    $v_active_2 = select <$w x i1> $v_active, <$w x i32> $v_mask_value, <$w x i32> $z\n"
-            "    store <$w x i32> $v_active_2, ptr $v_in_0_1, align 64\n",
+            "    store <$w x i32> $v_active_2, ptr $v_in_0_1, align $u\n",
             v->reg_index,
             v, tname_tfar, v, float_size * width,
             v, v,
@@ -1813,7 +1813,7 @@ static void jitc_llvm_render_trace(const Variable *v,
             v, v,
             v, v, v,
             v, v, v,
-            v, v);
+            v, v, jitc_llvm_max_align);
 
         if (jitc_llvm_vector_width > 1)
             fmt("    call void $v_func(ptr $v_in_0_1, ptr $v_next, ptr $v_in_ctx_1, ptr $v_in_1_1)\n",
