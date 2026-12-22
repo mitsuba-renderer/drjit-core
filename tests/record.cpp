@@ -277,7 +277,7 @@ TEST_ALL(11_opaque_width) {
  * multi-block replays.
  */
 TEST_ALL(12_block_mkperm) {
-    const uint32_t n_buckets = 8;
+    static const uint32_t n_buckets = 8;
 
     auto mkperm = [](UInt32 keys, uint32_t block_size, uint32_t buckets) {
         keys.eval();
@@ -309,7 +309,7 @@ TEST_ALL(12_block_mkperm) {
     }
 
     // Multi-block (block_size < size) across varying widths (including partial blocks)
-    const uint32_t block_size = 4;
+    static const uint32_t block_size = 4;
     auto block_sort = [mkperm](UInt32 x) {
         UInt32 keys = (x * 5 + 3) % n_buckets;
         UInt32 perm = mkperm(keys, block_size, n_buckets);
