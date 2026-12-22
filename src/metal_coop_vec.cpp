@@ -14,6 +14,7 @@
 #include "log.h"
 #include "coop_vec.h"
 #include "metal_coop_vec.h"
+#include "coop_vec.h"
 
 #include "metal_eval.h"
 
@@ -304,13 +305,50 @@ void jitc_metal_render_coop_vec_accum(const Variable *v,
         fmt("if ($v) {\n", mask);
 
     uint32_t base = (uint32_t) v->literal;
-    for (uint32_t i = 0; i < value->array_length; ++i)
-        fmt("atomic_fetch_add_explicit((device atomic_float*) "
-            "((device float*) $v + $u), $v_$u, memory_order_relaxed);\n",
-            target, base + i, value, i);
+    bool fast_math = ((v->literal >> 32) & 1u) != 0;
+    bool use_simd = callable_depth == 0 && fast_math;
+    for (uint32_t i = 0; i < value->array_length; ++i) {
+        if (use_simd) {
+            fmt("{ float _cs = simd_sum($v_$u); if (simd_is_first() && _cs != 0.0f) "
+                "atomic_fetch_add_explicit((device atomic_float*) "
+                "((device float*) $v + $u), _cs, memory_order_relaxed); }\n",
+                value, i, target, base + i);
+        } else {
+            fmt("atomic_fetch_add_explicit((device atomic_float*) "
+                "((device float*) $v + $u), $v_$u, memory_order_relaxed);\n",
+                target, base + i, value, i);
+        }
+    }
 
     if (!is_unmasked)
         put("}\n");
+}
+
+uint32_t jitc_metal_coop_outer_product_tg_bytes(const Variable *v,
+                                                const Variable *a,
+                                                const Variable *b) {
+    if (callable_depth > 0 || !v->data)
+        return 0;
+    const CoopVecOuterProductDescr *d = (const CoopVecOuterProductDescr *) v->data;
+    if (!d->fast_math)
+        return 0;
+    if ((VarType) a->type != VarType::Float32 ||
+        (VarType) b->type != VarType::Float32)
+        return 0;
+    uint32_t m = a->array_length, n = b->array_length;
+    if (m < 8 || n < 8 || (m % 8) != 0 || (n % 8) != 0 || d->stride != n)
+        return 0;
+    if ((uint64_t) d->offset + (uint64_t) m * d->stride > UINT32_MAX)
+        return 0;
+    const ThreadState *ts = thread_state(JitBackend::Metal);
+    if (ts->metal_simd_width != 32)
+        return 0;
+    uint32_t col_blk = std::min(n, 64u);
+    uint64_t floats = (uint64_t) m * 32u + 32u * (uint64_t) n + 8u * (uint64_t) col_blk;
+    uint64_t bytes = ((floats * sizeof(float) + 15u) / 16u) * 16u;
+    if (bytes > state.metal_devices[ts->device].threadgroup_memory_bytes)
+        return 0;
+    return (uint32_t) bytes;
 }
 
 void jitc_metal_render_coop_vec_outer_product_accum(const Variable *v,
@@ -318,21 +356,22 @@ void jitc_metal_render_coop_vec_outer_product_accum(const Variable *v,
                                                     const Variable *a,
                                                     const Variable *b,
                                                     const Variable *mask) {
-    const MatrixDescr *d = (const MatrixDescr *) v->data;
+    const CoopVecOuterProductDescr *d = (const CoopVecOuterProductDescr *) v->data;
     uint32_t m = a->array_length, n = b->array_length;
 
-    fmt("// coop_vec_outer_product_accum ($u x $u, "
-              "offset=$u, stride=$u)\n", m, n, d->offset, d->stride);
+    fmt("// coop_vec_outer_product_accum ($u x $u, offset=$u, stride=$u)\n",
+        m, n, d->offset, d->stride);
 
-    jitc_assert((VarType) a->type == VarType::Float32,
+    jitc_assert((VarType) a->type == VarType::Float32 &&
+                (VarType) b->type == VarType::Float32,
                 "jitc_metal_render_coop_vec_outer_product_accum(): expected "
                 "FP32 operands.");
 
     bool is_unmasked = mask->is_literal() && mask->literal == 1;
-    if (is_unmasked)
-        put("{\n");
-    else
+    if (!is_unmasked)
         fmt("if ($v) {\n", mask);
+    else
+        put("{\n");
 
     fmt("float _a[$u], _b[$u];\n", m, n);
     for (uint32_t i = 0; i < m; ++i)
@@ -340,11 +379,67 @@ void jitc_metal_render_coop_vec_outer_product_accum(const Variable *v,
     for (uint32_t j = 0; j < n; ++j)
         fmt("_b[$u] = $v_$u;\n", j, b, j);
 
-    fmt("for (uint _i = 0; _i < $u; ++_i)\n"
-        "    for (uint _j = 0; _j < $u; ++_j)\n"
-        "        atomic_fetch_add_explicit((device atomic_float*) "
-        "((device float*) $v + ($u + _i * $u + _j)), _a[_i] * _b[_j], memory_order_relaxed);\n",
-        m, n, target, d->offset, d->stride);
+    auto emit_scalar = [&](const char *ind) {
+        fmt("$sfor (uint _i = 0; _i < $u; ++_i)\n"
+            "$s    for (uint _j = 0; _j < $u; ++_j)\n"
+            "$s        atomic_fetch_add_explicit((device atomic_float*) "
+            "((device float*) $v + ($u + _i * $u + _j)), _a[_i] * _b[_j], memory_order_relaxed);\n",
+            ind, m, ind, n, ind, target, d->offset, d->stride);
+    };
+
+    uint32_t tg_bytes = jitc_metal_coop_outer_product_tg_bytes(v, a, b);
+    if (tg_bytes > 0 && metal_coop_tg_bytes >= tg_bytes) {
+        // Tiled simdgroup_float8x8 outer-product accumulation for full 32-lane simdgroups
+        fmt_intrinsic("#include <metal_simdgroup_matrix>");
+        uint32_t col_blk = std::min(n, 64u);
+        uint32_t max_tiles = col_blk / 8u;
+        fmt("if ((uint)((simd_vote::vote_t)simd_active_threads_mask()) == 0xFFFFFFFFu) {\n"
+            "    threadgroup float *_shA = _coop_sh;\n"
+            "    threadgroup float *_shB = _coop_sh + $u;\n"
+            "    threadgroup float *_shO = _coop_sh + $u;\n"
+            "    for (uint _i = 0; _i < $u; ++_i) _shA[_i * 32u + _sg_lane] = _a[_i];\n"
+            "    for (uint _j = 0; _j < $u; ++_j) _shB[_sg_lane * $u + _j] = _b[_j];\n"
+            "    simdgroup_barrier(mem_flags::mem_threadgroup);\n",
+            m * 32u, m * 32u + 32u * n, m, n, n);
+        fmt("    for (uint _row = 0; _row < $u; _row += 8u) {\n"
+            "        for (uint _col = 0; _col < $u; _col += $u) {\n"
+            "            uint _cw = min((uint)$u, (uint)$u - _col);\n"
+            "            uint _nt = _cw >> 3;\n"
+            "            simdgroup_float8x8 _acc[$u];\n"
+            "            for (uint _t = 0; _t < _nt; ++_t)\n"
+            "                _acc[_t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n",
+            m, n, col_blk, col_blk, n, max_tiles);
+        fmt("            for (uint _k = 0; _k < 32u; _k += 8u) {\n"
+            "                simdgroup_float8x8 _ma;\n"
+            "                simdgroup_load(_ma, &_shA[_row * 32u + _k], 32);\n"
+            "                for (uint _t = 0; _t < _nt; ++_t) {\n"
+            "                    simdgroup_float8x8 _mb;\n"
+            "                    simdgroup_load(_mb, &_shB[_k * $u + _col + _t * 8u], $u);\n"
+            "                    simdgroup_multiply_accumulate(_acc[_t], _ma, _mb, _acc[_t]);\n"
+            "                }\n"
+            "            }\n",
+            n, n);
+        fmt("            for (uint _t = 0; _t < _nt; ++_t)\n"
+            "                simdgroup_store(_acc[_t], &_shO[_t * 8u], _cw);\n"
+            "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "            uint _ne = 8u * _cw;\n"
+            "            for (uint _idx = _sg_lane; _idx < _ne; _idx += 32u) {\n"
+            "                float _ov = _shO[_idx];\n"
+            "                if (_ov != 0.0f) {\n"
+            "                    uint _r = _idx / _cw, _c = _idx - _r * _cw;\n"
+            "                    atomic_fetch_add_explicit((device atomic_float*)((device float*)$v + ($u + (_row + _r) * $u + (_col + _c))), _ov, memory_order_relaxed);\n"
+            "                }\n"
+            "            }\n"
+            "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "        }\n"
+            "    }\n"
+            "} else {\n",
+            target, d->offset, n);
+        emit_scalar("    ");
+        put("}\n");
+    } else {
+        emit_scalar("");
+    }
 
     put("}\n");
 }

@@ -1044,6 +1044,10 @@ bool jitc_metal_kernel_compile(ThreadState *ts, Kernel &kernel) {
                                           : nullptr;
         // Check if kernels must be launched with a call table slot
         kernel.metal.has_call_table = has_call_table;
+        if (metal_coop_tg_bytes > 0 &&
+            (pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 32))
+            jitc_raise("jit_metal_kernel_compile(): CoopVec matrix kernel requires 32-lane simdgroup PSO.");
+        kernel.metal.coop_tg_bytes = metal_coop_tg_bytes;
         kernel.size = (uint32_t) source_bytes;
 
         // Remember the MTLFunction of each intersection function unit. The

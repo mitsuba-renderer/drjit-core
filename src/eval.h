@@ -162,6 +162,9 @@ extern void jitc_metal_format(const char *src, size_t size, StringBuffer &out);
 /// table, or -1 if the kernel performs no calls. Set by jitc_assemble().
 extern int metal_vft_arg_index;
 
+/// Dynamic threadgroup scratch bytes for CoopVec SIMD-group matrix accumulation
+extern uint32_t metal_coop_tg_bytes;
+
 /// Emit the shared Metal unit prologue (#include etc.) into 'buffer'
 extern void jitc_metal_render_prologue();
 #endif

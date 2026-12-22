@@ -119,6 +119,8 @@ struct Kernel {
             /// Whether codegen reserved a trailing ``params.args[]`` call-table
             /// slot (even if call_table_vft is potentially NULL).
             bool has_call_table;
+            /// Dynamic threadgroup bytes for CoopVec SIMD-group matrix accumulation
+            uint32_t coop_tg_bytes;
         } metal;
 #endif
     };
