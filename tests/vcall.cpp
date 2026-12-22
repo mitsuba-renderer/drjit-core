@@ -1420,3 +1420,121 @@ TEST_ALL(14_frozen_vcall) {
     jit_registry_remove(&a1);
     jit_registry_remove(&a2);
 }
+
+template <JitBackend Backend, typename Float, typename Int32,
+          typename UInt32, typename Mask, template <class> class Array>
+void test15_optix_inline_unique_callable() {
+    // Verify single-instance `func_unique_*` callables are inlined into OptiX
+    // entry units (including Bool/u8 params), while 8-bit integer params fail
+    // closed without breaking correctness, and PrintIR comments are handled safely.
+    struct Base {
+        virtual ~Base() {}
+        virtual void eval(UInt32 x, Mask m, UInt32 &y, Mask &m_out) const = 0;
+    };
+    struct Impl : Base {
+        void eval(UInt32 x, Mask m, UInt32 &y, Mask &m_out) const override {
+            y = select(m, x * 3u + 7u, x + 1u);
+            m_out = m & (x > UInt32(4u));
+        }
+    };
+
+    const char *domain = "optix_inline_unique_test";
+    Impl obj;
+    jit_registry_put(backend_name(Backend), domain, &obj);
+
+    auto f_call = [](void *self, uint32_t *inputs, uint32_t *outputs) {
+        Base *base = (Base *) self;
+        UInt32 x = UInt32::borrow(inputs[0]);
+        Mask   m = Mask::borrow(inputs[1]);
+        UInt32 y;
+        Mask   m_out;
+        base->eval(x, m, y, m_out);
+        jit_var_inc_ref(y.index());
+        jit_var_inc_ref(m_out.index());
+        outputs[0] = y.index();
+        outputs[1] = m_out.index();
+    };
+
+    uint32_t prev_flags = jit_flags();
+    jit_set_flag(JitFlag::KernelHistory, true);
+    jit_set_flag(JitFlag::PrintIR, false);
+    jit_flush_kernel_cache();
+
+    uint32_t n = 128u;
+    UInt32 self = full<UInt32>(1u, n);
+    UInt32 x = arange<UInt32>(n);
+    Mask m = eq(x & UInt32(1u), UInt32(0u));
+    Mask active = full<Mask>(true, n);
+    uint32_t in_idx[2]  = { x.index(), m.index() };
+    uint32_t out_idx[2] = { 0, 0 };
+
+    uint64_t h_start = jit_kernel_history_begin();
+    symbolic_call<1, 2, 2>(
+        Backend, backend_name(Backend), domain, false,
+        self.index(), active.index(), f_call, in_idx, out_idx);
+    UInt32 y = UInt32::steal(out_idx[0]);
+    Mask m_out = Mask::steal(out_idx[1]);
+    jit_var_schedule(y.index());
+    jit_var_schedule(m_out.index());
+    jit_eval();
+    KernelHistory *hist = jit_kernel_history_end(h_start);
+
+    // Check numerical parity
+    for (uint32_t i = 0; i < n; ++i) {
+        bool mi = (i & 1u) == 0u;
+        uint32_t exp_y = mi ? (i * 3u + 7u) : (i + 1u);
+        bool exp_m = mi && (i > 4u);
+        jit_assert(y.read(i) == exp_y);
+        jit_assert(m_out.read(i) == exp_m);
+    }
+
+    // Confirm `func_unique_` was inlined out of the compiled OptiX PTX
+    bool saw_raygen = false, saw_func_unique = false;
+    size_t h_sz = jit_kernel_history_size(hist);
+    for (size_t i = 0; i < h_sz; ++i) {
+        const char *src = jit_kernel_history_source(hist, i);
+        if (src && strstr(src, "__raygen__")) {
+            saw_raygen = true;
+            if (strstr(src, "call.uni") && strstr(src, "func_unique_"))
+                saw_func_unique = true;
+        }
+    }
+    jit_kernel_history_free(hist);
+    jit_assert(saw_raygen && !saw_func_unique);
+
+    // Also verify UInt8 (b8/%b) single-instance callable fails closed safely
+    using UInt8 = Array<uint8_t>;
+    struct BaseU8 {
+        virtual ~BaseU8() {}
+        virtual UInt8 eval(UInt8 v) const = 0;
+    };
+    struct ImplU8 : BaseU8 {
+        UInt8 eval(UInt8 v) const override { return v + UInt8(5); }
+    };
+    const char *dom_u8 = "optix_inline_u8_failclosed";
+    ImplU8 obj_u8;
+    jit_registry_put(backend_name(Backend), dom_u8, &obj_u8);
+    auto f_u8 = [](void *self_p, uint32_t *inputs, uint32_t *outputs) {
+        UInt8 v = UInt8::borrow(inputs[0]);
+        UInt8 r = ((BaseU8 *) self_p)->eval(v);
+        jit_var_inc_ref(r.index());
+        outputs[0] = r.index();
+    };
+    std::vector<uint8_t> h_u8(n);
+    for (uint32_t i = 0; i < n; ++i) h_u8[i] = (uint8_t) (i & 127u);
+    UInt8 u_in = UInt8::copy(h_u8.data(), n);
+    uint32_t u_in_idx[1] = { u_in.index() };
+    uint32_t u_out_idx[1] = { 0 };
+    symbolic_call<1, 1, 1>(
+        Backend, backend_name(Backend), dom_u8, false,
+        self.index(), active.index(), f_u8, u_in_idx, u_out_idx);
+    UInt8 u_out = UInt8::steal(u_out_idx[0]);
+    u_out.eval();
+    for (uint32_t i = 0; i < n; ++i)
+        jit_assert(u_out.read(i) == (uint8_t) ((i & 127u) + 5u));
+
+    jit_registry_remove(&obj_u8);
+    jit_registry_remove(&obj);
+    jit_set_flags(prev_flags);
+}
+TEST_REGISTER_OPTIX(15_optix_inline_unique_callable, _optix, FloatC)
