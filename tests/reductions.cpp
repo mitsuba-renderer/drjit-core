@@ -455,3 +455,61 @@ TEST_ALL_FLOAT_AGNOSTIC(16_mask_reduce_unevaluated) {
         }
     }
 }
+TEST_CUDA_FP32(17_scatter_reduce_wide_outlined) {
+    // Verify outlined wide packet scatter_reduce(Add, Local) and solo fast path
+    // across distinct, grouped, uniform, and random collision patterns with repeated sites.
+    const uint32_t N = 4096u;
+    const uint32_t widths[] = { 4u, 8u, 16u, 32u };
+
+    for (size_t wi = 0; wi < 4; ++wi) {
+        uint32_t C = widths[wi];
+        for (int pat = 0; pat < 4; ++pat) {
+            uint32_t M = (pat == 0) ? N : (pat == 1 ? 1u : (pat == 2 ? N / 4u : 128u));
+            std::vector<uint32_t> h_idx(N);
+            std::vector<float> h_val(N);
+            std::vector<float> h_ref(M * C, 0.f);
+
+            for (uint32_t i = 0; i < N; ++i) {
+                uint32_t bin = (pat == 0) ? i
+                             : (pat == 1) ? 0u
+                             : (pat == 2) ? (i / 4u)
+                                          : ((i * 2654435761u >> 16) % M);
+                h_idx[i] = bin;
+                h_val[i] = (float) ((i % 11) + 1) * 0.125f;
+            }
+
+            UInt32 idx = UInt32::copy(h_idx.data(), N);
+            Float val = Float::copy(h_val.data(), N);
+            Float dst = zeros<Float>(M * C);
+            dst.eval();
+            Mask mask = full<Mask>(true, N);
+
+            // Emit 2 repeated scatter sites into the same kernel to exercise helper reuse
+            for (int site = 0; site < 2; ++site) {
+                std::vector<Float> chs;
+                std::vector<uint32_t> ptrs(C);
+                chs.reserve(C);
+                float scale = (site == 0) ? 1.f : 0.5f;
+                for (uint32_t c = 0; c < C; ++c) {
+                    float factor = scale * (1.f + 0.02f * (float) c);
+                    chs.push_back(val * Float(factor));
+                    ptrs[c] = chs.back().index();
+                }
+                dst = Float::steal(jit_var_scatter_packet(
+                    C, dst.index(), ptrs.data(), idx.index(), mask.index(),
+                    ReduceOp::Add, ReduceMode::Local));
+                for (uint32_t i = 0; i < N; ++i)
+                    for (uint32_t c = 0; c < C; ++c)
+                        h_ref[h_idx[i] * C + c] += h_val[i] * scale * (1.f + 0.02f * (float) c);
+            }
+            dst.eval();
+
+            std::vector<float> h_out(M * C);
+            jit_memcpy(Backend, h_out.data(), dst.data(), sizeof(float) * M * C);
+            for (size_t k = 0; k < M * C; ++k) {
+                float diff = std::abs(h_out[k] - h_ref[k]);
+                jit_assert(diff <= 1e-3f * std::max(1.f, std::abs(h_ref[k])));
+            }
+        }
+    }
+}
