@@ -498,7 +498,7 @@ void jitc_llvm_render_scatter_reduce(const Variable *v,
                                      const Variable *mask) {
 
     ReduceOp op = (ReduceOp) (uint32_t) v->literal;
-    ReduceMode mode = (ReduceMode) (uint32_t) (v->literal >> 32);
+    ReduceMode mode = (ReduceMode) ((v->literal >> 32) & 0xFFFFu);
     VarType vt = (VarType) value->type;
 
     const char *variant;

@@ -1243,7 +1243,7 @@ static void jitc_llvm_render(Variable *v) {
             break;
 
         case VarKind::Scatter:
-            if (v->literal)
+            if ((ReduceOp) (uint32_t) v->literal != ReduceOp::Identity)
                 jitc_llvm_render_scatter_reduce(v, a0, a1, a2, a3);
             else
                 jitc_llvm_render_scatter(v, a0, a1, a2, a3);

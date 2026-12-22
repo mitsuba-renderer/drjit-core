@@ -355,7 +355,7 @@ void jitc_cuda_render_scatter_reduce(const Variable *v,
     const char *tp = jitc_cuda_reduce_tp(vt, op);
     const char *op_name = cuda_reduce_op_name[(int) op];
 
-    ReduceMode mode = (ReduceMode) (uint32_t) (v->literal >> 32);
+    ReduceMode mode = (ReduceMode) ((v->literal >> 32) & 0xFFFFu);
     const ThreadState *ts = thread_state_cuda;
     bool warp_reduce_supported = ts->ptx_version >= 63 && ts->compute_capability >= 70 &&
                        (vt == VarType::UInt32 || vt == VarType::Int32 ||

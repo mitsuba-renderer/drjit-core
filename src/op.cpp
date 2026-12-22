@@ -3166,8 +3166,10 @@ uint32_t jitc_var_scatter(uint32_t target_, uint32_t value, uint32_t index_,
                                      : BoundsCheckType::ScatterReduce,
             index_ /* original index */, mask_2, target_size));
 
-    // Encode the 'op' and 'mode' variables into variable's literal field
-    uint64_t literal = (((uint64_t) mode) << 32) + ((uint64_t) op);
+    // Encode 'op', 'mode', and trace-time FastMath (for reductions) into literal
+    uint64_t fm = (op != ReduceOp::Identity &&
+                   (flags & (uint32_t) JitFlag::FastMath)) ? 1ull : 0ull;
+    uint64_t literal = (fm << 48) | (((uint64_t) mode) << 32) | ((uint64_t) op);
 
     uint32_t op_size = std::max(var_info.size, jitc_var(mask_2)->size);
     uint32_t scatter_op = jitc_var_new_node_4(
@@ -3437,6 +3439,7 @@ uint32_t jitc_var_scatter_packet(size_t n, uint32_t target_,
     jitc_var(target)->set_reduce_op(op);
 
     psd->mode = mode;
+    psd->fast_math = (flags & (uint32_t) JitFlag::FastMath) != 0;
     psd->op = op;
     if (reduce_expanded)
         psd->to_reduce = WeakRef(target, jitc_var(target)->counter);
