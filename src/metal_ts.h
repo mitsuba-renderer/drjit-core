@@ -14,6 +14,8 @@
 #if defined(DRJIT_ENABLE_METAL)
 
 #include <cstring>
+#include <deque>
+#include <string>
 #include "log.h"
 #include "var.h"
 #include "metal.h"
@@ -34,9 +36,11 @@ struct MetalThreadState final : ThreadState {
     void *ensure_compute_encoder();
     void *ensure_blit_encoder();
 
-    /// Commit the pending command buffer (if one is open) and, when ``wait`` is
-    /// set, block until all committed GPU work has finished.
-    void flush(bool wait);
+    /// Commit the pending command buffer and optionally wait for completion
+    void flush(bool wait, bool raise_on_error = true);
+
+    /// Reap completed command buffers; clear and report any recorded error
+    void check_error(const char *caller, bool raise_on_error = true);
 
     /// The Metal backend uses barrier() as a hint to submit the command buffer
     void barrier() override;
@@ -151,6 +155,20 @@ public:
 
     /// Re-entrancy depth for kernel-history recording
     uint32_t metal_history_depth = 0;
+
+private:
+    /// Pop already-completed command buffers from ``metal_inflight_cbs``
+    void reap_completed();
+
+    /// Record the first error from a failed ``id<MTLCommandBuffer>``
+    void record_cb_error(void *cb);
+
+    /// Committed ``id<MTLCommandBuffer>`` handles awaiting status verification
+    std::deque<void *> metal_inflight_cbs;
+
+    /// First command-buffer error since the last sync/check (empty if healthy)
+    std::string metal_error;
+    uint32_t metal_error_count = 0;
 };
 
 #endif // defined(DRJIT_ENABLE_METAL)

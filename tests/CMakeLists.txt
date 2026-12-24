@@ -55,6 +55,14 @@ if (DRJIT_ENABLE_METAL)
     "-framework Foundation" "-framework Metal")
   add_test(NAME metal_triangle COMMAND metal_triangle
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+  add_executable(metal_error metal_error.mm)
+  set_property(TARGET metal_error PROPERTY CXX_STANDARD 17)
+  set_source_files_properties(metal_error.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+  target_link_libraries(metal_error PRIVATE drjit-core
+    "-framework Foundation" "-framework Metal")
+  add_test(NAME metal_error COMMAND metal_error
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 add_executable(microbenchmark microbenchmark.cpp)

@@ -173,19 +173,26 @@ void jitc_all_async(JitBackend backend, uint8_t *values, uint32_t size, uint8_t 
 /// 'All' reduction for boolean arrays
 bool jitc_all(JitBackend backend, uint8_t *values, uint32_t size) {
     uint8_t buf[4], *tmp;
-    if (jitc_is_gpu(backend))
+    bool is_gpu = jitc_is_gpu(backend);
+    if (is_gpu)
         tmp = (uint8_t *) jitc_malloc(backend, 4, /*shared=*/true);
     else
         tmp = buf;
 
     jitc_all_async_4(backend, values, size, tmp);
-    jitc_sync_thread(thread_state(backend));
+    try {
+        jitc_sync_thread(thread_state(backend));
+    } catch (...) {
+        if (is_gpu)
+            jitc_free(tmp);
+        throw;
+    }
 
     // The reduction leaves four partials in 'tmp' (4 bools packed per u32)
     // that combine with a final AND.
     bool result = (tmp[0] & tmp[1] & tmp[2] & tmp[3]) != 0;
 
-    if (jitc_is_gpu(backend))
+    if (is_gpu)
         jitc_free(tmp);
 
     return result;
@@ -194,17 +201,24 @@ bool jitc_all(JitBackend backend, uint8_t *values, uint32_t size) {
 /// 'Any' reduction for boolean arrays
 bool jitc_any(JitBackend backend, uint8_t *values, uint32_t size) {
     uint8_t buf[4], *tmp;
-    if (jitc_is_gpu(backend))
+    bool is_gpu = jitc_is_gpu(backend);
+    if (is_gpu)
         tmp = (uint8_t *) jitc_malloc(backend, 4, /*shared=*/true);
     else
         tmp = buf;
 
     jitc_any_async_4(backend, values, size, tmp);
-    jitc_sync_thread(thread_state(backend));
+    try {
+        jitc_sync_thread(thread_state(backend));
+    } catch (...) {
+        if (is_gpu)
+            jitc_free(tmp);
+        throw;
+    }
 
     bool result = (tmp[0] | tmp[1] | tmp[2] | tmp[3]) != 0;
 
-    if (jitc_is_gpu(backend))
+    if (is_gpu)
         jitc_free(tmp);
 
     return result;

@@ -7,9 +7,10 @@
 #include "io.h"
 #include "util.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <algorithm>
 
 // Carbon (deprecated) defines a ThreadState type that conflicts with Dr.Jit.
 // The following definition suppresses this.
@@ -19,9 +20,78 @@
 
 #include "metal_launch.h"
 
+namespace {
+const char *metal_error_name(MTLCommandBufferError code) {
+    switch (code) {
+        case MTLCommandBufferErrorNone:
+            return "MTLCommandBufferErrorNone";
+        case MTLCommandBufferErrorInternal:
+            return "MTLCommandBufferErrorInternal";
+        case MTLCommandBufferErrorTimeout:
+            return "MTLCommandBufferErrorTimeout";
+        case MTLCommandBufferErrorPageFault:
+            return "MTLCommandBufferErrorPageFault";
+        case MTLCommandBufferErrorAccessRevoked:
+            return "MTLCommandBufferErrorAccessRevoked";
+        case MTLCommandBufferErrorNotPermitted:
+            return "MTLCommandBufferErrorNotPermitted";
+        case MTLCommandBufferErrorOutOfMemory:
+            return "MTLCommandBufferErrorOutOfMemory";
+        case MTLCommandBufferErrorInvalidResource:
+            return "MTLCommandBufferErrorInvalidResource";
+#if defined(__MAC_11_0)
+        case MTLCommandBufferErrorMemoryless:
+            return "MTLCommandBufferErrorMemoryless";
+#endif
+        case MTLCommandBufferErrorDeviceRemoved:
+            return "MTLCommandBufferErrorDeviceRemoved";
+#if defined(__MAC_12_0)
+        case MTLCommandBufferErrorStackOverflow:
+            return "MTLCommandBufferErrorStackOverflow";
+#endif
+        default:
+            return "MTLCommandBufferErrorUnknown";
+    }
+}
+
+std::string metal_format_cb_error(id<MTLCommandBuffer> cb) {
+    NSError *err = cb.error;
+    NSInteger code = err ? err.code : 0;
+
+    const char *ename =
+        (err && [err.domain isEqualToString:MTLCommandBufferErrorDomain])
+            ? metal_error_name((MTLCommandBufferError) code)
+            : "MTLCommandBufferError";
+    std::string desc = (err && err.localizedDescription)
+                           ? std::string(err.localizedDescription.UTF8String)
+                           : std::string("no error information");
+
+    char timing[32] = "";
+    double elapsed_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    if (elapsed_ms > 0.0)
+        snprintf(timing, sizeof(timing), ", %.1f ms", elapsed_ms);
+
+    char header[256];
+    snprintf(header, sizeof(header),
+             "Metal command buffer failed (%s, code=%ld%s): ",
+             ename, (long) code, timing);
+
+    return std::string(header) + desc;
+}
+} // namespace
+
+void jitc_metal_check_cb(void *cb_ptr, const char *caller) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) cb_ptr;
+        if (unlikely(cb && cb.status == MTLCommandBufferStatusError)) {
+            std::string msg = metal_format_cb_error(cb);
+            jitc_raise("%s(): %s", caller, msg.c_str());
+        }
+    }
+}
+
 MetalThreadState::~MetalThreadState() {
-    // Wait for any queued computation to finish
-    flush(/* wait = */ true);
+    flush(/* wait = */ true, /* raise_on_error = */ false);
 }
 
 // ============================================================================
@@ -69,7 +139,64 @@ void *MetalThreadState::ensure_blit_encoder() {
     return metal_encoder;
 }
 
-void MetalThreadState::flush(bool wait) {
+void MetalThreadState::record_cb_error(void *cb_ptr) {
+    metal_error_count++;
+    if (!metal_error.empty())
+        return; // Keep the first failing command buffer
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) cb_ptr;
+    metal_error = metal_format_cb_error(cb);
+}
+
+void MetalThreadState::reap_completed() {
+    if (metal_inflight_cbs.empty())
+        return;
+
+    id<MTLCommandBuffer> front =
+        (__bridge id<MTLCommandBuffer>) metal_inflight_cbs.front();
+    if (front.status < MTLCommandBufferStatusCompleted)
+        return;
+
+    @autoreleasepool {
+        while (!metal_inflight_cbs.empty()) {
+            id<MTLCommandBuffer> cb =
+                (__bridge id<MTLCommandBuffer>) metal_inflight_cbs.front();
+            MTLCommandBufferStatus st = cb.status;
+            if (st < MTLCommandBufferStatusCompleted)
+                break;
+            if (unlikely(st == MTLCommandBufferStatusError))
+                record_cb_error(metal_inflight_cbs.front());
+            (void) (__bridge_transfer id<MTLCommandBuffer>)
+                metal_inflight_cbs.front();
+            metal_inflight_cbs.pop_front();
+        }
+    }
+}
+
+void MetalThreadState::check_error(const char *caller, bool raise_on_error) {
+    reap_completed();
+    if (likely(metal_error.empty()))
+        return;
+
+    std::string msg = std::move(metal_error);
+    uint32_t count = metal_error_count;
+    metal_error.clear();
+    metal_error_count = 0;
+
+    if (count > 1) {
+        char extra[64];
+        snprintf(extra, sizeof(extra),
+                 " (+%u additional command buffer failure%s)",
+                 count - 1, count - 1 == 1 ? "" : "s");
+        msg += extra;
+    }
+
+    if (raise_on_error)
+        jitc_raise("%s(): %s", caller, msg.c_str());
+    else
+        jitc_log(Warn, "%s(): %s", caller, msg.c_str());
+}
+
+void MetalThreadState::flush(bool wait, bool raise_on_error) {
     @autoreleasepool {
         if (metal_cb) {
             // Commit the current command buffer
@@ -87,10 +214,8 @@ void MetalThreadState::flush(bool wait) {
 
             [cb commit];
 
-            // Keep track of the last submitted command buffer
-            if (metal_last_cb)
-                (void) (__bridge_transfer id<MTLCommandBuffer>) metal_last_cb;
-            metal_last_cb = (__bridge_retained void *) cb;
+            reap_completed();
+            metal_inflight_cbs.push_back((__bridge_retained void *) cb);
         }
 
         // Return released buffers to the memory cache
@@ -100,17 +225,33 @@ void MetalThreadState::flush(bool wait) {
             free_next.clear();
         }
 
-        // Wait out the in-flight command buffer if requested.
-        if (wait && metal_last_cb) {
-            id<MTLCommandBuffer> last =
-                (__bridge_transfer id<MTLCommandBuffer>) metal_last_cb;
-            metal_last_cb = nullptr;
-            [last waitUntilCompleted];
+        // Wait out all in-flight command buffers and verify every one succeeded
+        if (wait) {
+            if (!metal_inflight_cbs.empty()) {
+                id<MTLCommandBuffer> last =
+                    (__bridge id<MTLCommandBuffer>) metal_inflight_cbs.back();
+                [last waitUntilCompleted];
 
-            // Handle deferred frees not attached to a command buffer, which are
-            // safe to release now.
+                while (!metal_inflight_cbs.empty()) {
+                    id<MTLCommandBuffer> cb =
+                        (__bridge_transfer id<MTLCommandBuffer>)
+                            metal_inflight_cbs.front();
+                    metal_inflight_cbs.pop_front();
+                    MTLCommandBufferStatus st = cb.status;
+                    if (unlikely(st < MTLCommandBufferStatusCompleted)) {
+                        [cb waitUntilCompleted];
+                        st = cb.status;
+                    }
+                    if (unlikely(st == MTLCommandBufferStatusError))
+                        record_cb_error((__bridge void *) cb);
+                }
+            }
+
+            // Release unattached deferred frees before potentially raising
             if (void *batch = take_deferred_free())
                 jitc_malloc_release_batch(batch);
+
+            check_error("jit_sync_thread", raise_on_error);
         }
     }
 }
@@ -532,16 +673,21 @@ void MetalThreadState::memcpy(void *dst, const void *src, size_t size) {
         // Exactly one endpoint is host memory: stage through a Shared buffer
         // and wait. (jitc_var_mem_copy() handles the asynchronous upload path.)
         void *staging = jitc_malloc(JitBackend::Metal, size, /*shared=*/true);
-        if (!src_dev) {
-            // Host -> device upload.
-            std::memcpy(staging, src, size);
-            memcpy_async(dst, staging, size);
-            flush(/* wait = */ true);
-        } else {
-            // Device -> host readback.
-            memcpy_async(staging, src, size);
-            flush(/* wait = */ true);
-            std::memcpy(dst, staging, size);
+        try {
+            if (!src_dev) {
+                // Host -> device upload.
+                std::memcpy(staging, src, size);
+                memcpy_async(dst, staging, size);
+                flush(/* wait = */ true);
+            } else {
+                // Device -> host readback.
+                memcpy_async(staging, src, size);
+                flush(/* wait = */ true);
+                std::memcpy(dst, staging, size);
+            }
+        } catch (...) {
+            jitc_free(staging);
+            throw;
         }
         jitc_free(staging);
     }
@@ -1122,10 +1268,15 @@ uint32_t MetalThreadState::compress(const uint8_t *in, uint32_t size,
         // stage it in the shared 'count' allocation for host readback
         memcpy_async(count, (uint8_t *) prefix + (size_t) (size - 1) * 4, 4);
 
-        hist.record(); // capture timing before the synchronizing flush below
-        flush(/* wait = */ true);
-        uint32_t result = *(uint32_t *) count;
         jitc_free(prefix);
+        hist.record(); // capture timing before the synchronizing flush below
+        try {
+            flush(/* wait = */ true);
+        } catch (...) {
+            jitc_free(count);
+            throw;
+        }
+        uint32_t result = *(uint32_t *) count;
         jitc_free(count);
         return result;
     }
@@ -1173,7 +1324,13 @@ static uint32_t metal_mkperm_finish(MetalThreadState *ts,
     // (its last reader), so block only when results go back to the host.
     jitc_free(buckets);
     hist.record();
-    ts->flush(/* wait = */ offsets != nullptr);
+    try {
+        ts->flush(/* wait = */ offsets != nullptr);
+    } catch (...) {
+        if (counter)
+            jitc_free(counter);
+        throw;
+    }
 
     uint32_t unique_count = 0;
     if (offsets) {
@@ -1181,7 +1338,8 @@ static uint32_t metal_mkperm_finish(MetalThreadState *ts,
         offsets[4 * bucket_count] = unique_count;
     }
 
-    jitc_free(counter);
+    if (counter)
+        jitc_free(counter);
     return unique_count;
 }
 
@@ -1478,9 +1636,15 @@ JitEvent jitc_metal_event_create(bool enable_timing) {
 
 void jitc_metal_event_destroy(JitEvent event) {
     EventData *e = (EventData *) event;
-    if (e->metal_event) {
-        (void) (__bridge_transfer id<MTLSharedEvent>) e->metal_event;
-        e->metal_event = nullptr;
+    @autoreleasepool {
+        if (e->metal_cb) {
+            (void) (__bridge_transfer id<MTLCommandBuffer>) e->metal_cb;
+            e->metal_cb = nullptr;
+        }
+        if (e->metal_event) {
+            (void) (__bridge_transfer id<MTLSharedEvent>) e->metal_event;
+            e->metal_event = nullptr;
+        }
     }
     delete e;
 }
@@ -1499,6 +1663,11 @@ void jitc_metal_event_record(JitEvent event) {
         // The counter is read without the state lock by jit_event_query()
         uint64_t value = __atomic_add_fetch(&e->metal_value, 1, __ATOMIC_RELEASE);
         [cb encodeSignalEvent:ev value:value];
+
+        if (e->metal_cb)
+            (void) (__bridge_transfer id<MTLCommandBuffer>) e->metal_cb;
+        e->metal_cb = (__bridge_retained void *) cb;
+        e->ts = ts;
     }
 
     ts->flush(/* wait = */ false);
@@ -1516,16 +1685,39 @@ void jitc_metal_event_wait(JitEvent event) {
     MetalThreadState *ts = (MetalThreadState *)
         thread_state(JitBackend::Metal)->actual_state();
 
-    // Commit before blocking, else a same-thread record()/wait() self-deadlocks.
+    // Commit before blocking, else a same-thread record()/wait() self-deadlocks
     ts->flush(/* wait = */ false);
 
     @autoreleasepool {
         id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) e->metal_event;
+        id<MTLCommandBuffer> rec_cb = (__bridge id<MTLCommandBuffer>) e->metal_cb;
         uint64_t value = e->metal_value;
-        // Release the lock lock while waiting
-        unlock_guard guard(state.lock);
-        // waitUntilSignaledValue returns false on timeout
-        while (ev.signaledValue < value)
-            [ev waitUntilSignaledValue:value timeoutMS:1000];
+        bool same_thread = (e->ts == ts);
+        {
+            unlock_guard guard(state.lock);
+            if (rec_cb) {
+                [rec_cb waitUntilCompleted];
+            } else {
+                while (ev.signaledValue < value)
+                    [ev waitUntilSignaledValue:value timeoutMS:1000];
+            }
+        }
+
+        if (rec_cb && rec_cb.status == MTLCommandBufferStatusCompleted &&
+            e->metal_cb == (__bridge void *) rec_cb) {
+            // Release the completed CB handle so long-lived events don't pin it
+            (void) (__bridge_transfer id<MTLCommandBuffer>) e->metal_cb;
+            e->metal_cb = nullptr;
+        }
+
+        if (rec_cb && rec_cb.status == MTLCommandBufferStatusError) {
+            // If waiting on the recording thread, clear its queued error too
+            if (same_thread)
+                ts->check_error("jit_event_wait");
+            jitc_metal_check_cb((__bridge void *) rec_cb, "jit_event_wait");
+        }
+
+        if (same_thread)
+            ts->check_error("jit_event_wait");
     }
 }
