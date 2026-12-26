@@ -130,12 +130,12 @@ static const char *jitc_cuda_reduce_op_ftz(VarType vt, ReduceOp op) {
 
 /// Declare the registers shared by the warp reduction routines below
 static void jitc_cuda_declare_warp_regs(uint32_t n, const char *tp, bool is64) {
-    put("        .reg .b32 %active, %index, %mask_lt, %mask_gt, %peers,\n"
+    put("        .reg .b32 %active, %index, %mask_eq, %mask_lt, %mask_gt, %peers,\n"
         "                  %peers_lt, %peers_rev, %rank, %rank_bit, %rank_ballot;\n");
     if (is64)
         put("        .reg .b32 %q0l, %q0h, %q1l, %q1h;\n");
     fmt("        .reg .$s %q0_<$u>, %q1;\n"
-        "        .reg .pred %leader, %partial, %done, %valid, %rank_even, %unused;\n",
+        "        .reg .pred %leader, %partial, %solo, %all_solo, %done, %valid, %rank_even, %unused;\n",
         tp, n);
 }
 
@@ -237,12 +237,13 @@ static void jitc_cuda_emit_leader_atomics(uint32_t n, VarType vt, const char *tp
     }
 }
 
-/// Emit a segmented butterfly warp-reduction that separately reduces ``n``
-/// variables of type ``vt`` within the warp, then atomically scatters the
-/// per-group result to memory. The packet base address is assumed to be in
-/// ``%rd3``.  Uses packet atomics if ``use_packet_atomics`` is set.
-void jitc_cuda_render_warp_reduce(uint32_t n, const uint32_t *values, VarType vt,
-                                  ReduceOp op, bool use_packet_atomics) {
+/// Emit the body of a segmented butterfly warp-reduction.
+/// ``arg_mode``: 0 = inline from ``values[]``, 1 = ``.reg v0..v{n-1}``,
+/// 2 = ``.param vals[]``.
+static void jitc_cuda_render_warp_reduce_body(uint32_t n, const uint32_t *values,
+                                              VarType vt, ReduceOp op,
+                                              bool use_packet_atomics,
+                                              int arg_mode) {
     const char *tp     = jitc_cuda_reduce_tp(vt, op),
                *op_ftz = jitc_cuda_reduce_op_ftz(vt, op);
     uint32_t tsize = type_size[(int) vt];
@@ -254,8 +255,14 @@ void jitc_cuda_render_warp_reduce(uint32_t n, const uint32_t *values, VarType vt
         jitc_cuda_declare_atomic_minmax(vt);
     put("\n");
 
-    for (uint32_t i = 0; i < n; ++i)
-        fmt("        mov.$s %q0_$u, $v;\n", tp, i, jitc_var(values[i]));
+    for (uint32_t i = 0; i < n; ++i) {
+        if (arg_mode == 1)
+            fmt("        mov.$s %q0_$u, v$u;\n", tp, i, i);
+        else if (arg_mode == 2)
+            fmt("        ld.param.$s %q0_$u, [vals+$u];\n", tp, i, i * tsize);
+        else
+            fmt("        mov.$s %q0_$u, $v;\n", tp, i, jitc_var(values[i]));
+    }
 
     jitc_cuda_emit_warp_match(log2i_ceil(tsize));
 
@@ -267,13 +274,78 @@ void jitc_cuda_render_warp_reduce(uint32_t n, const uint32_t *values, VarType vt
         "        setp.eq.u32 %leader, %index, 0;\n");
     jitc_cuda_emit_butterfly(n, tp, op_ftz, is64, 32, "31", "%active");
 
-    // Otherwise, do a reduction within segments
+    // Fast path when all active lanes target distinct addresses
     put("        bra reduce_done;\n\n"
-        "    reduce_partial:\n");
+        "    reduce_partial:\n"
+        "        mov.u32 %mask_eq, %lanemask_eq;\n"
+        "        setp.eq.u32 %solo, %peers, %mask_eq;\n"
+        "        vote.sync.all.pred %all_solo, %solo, %active;\n"
+        "        setp.eq.u32 %leader, %mask_eq, %mask_eq;\n"
+        "        @%all_solo bra reduce_done;\n\n");
     jitc_cuda_emit_peer_reduce(n, tp, op_ftz, is64);
     put("    reduce_done:\n");
     jitc_cuda_emit_leader_atomics(n, vt, tp, op, use_packet_atomics);
     put("    }\n");
+}
+
+/// Emit a segmented butterfly warp-reduction that separately reduces ``n``
+/// variables of type ``vt`` within the warp, then atomically scatters the
+/// per-group result to memory. The packet base address is assumed to be in
+/// ``%rd3``.  Uses packet atomics if ``use_packet_atomics`` is set.
+void jitc_cuda_render_warp_reduce(uint32_t n, const uint32_t *values, VarType vt,
+                                  ReduceOp op, bool use_packet_atomics) {
+    // Outline wide or OptiX warp reductions into a shared per-unit PTX helper
+    if (n >= 4 || (uses_optix && op == ReduceOp::Add)) {
+        const char *tp      = jitc_cuda_reduce_tp(vt, op);
+        const char *op_name = cuda_reduce_op_name[(int) op];
+        uint32_t tsize      = type_size[(int) vt];
+        bool emulated       = jitc_cuda_atomic_minmax_emulated(vt, op);
+        bool pkt            = use_packet_atomics && !emulated;
+        bool use_reg_args   = (n <= 16);
+
+        char fn_name[96];
+        snprintf(fn_name, sizeof(fn_name), "drjit_wred_%u_%s_%s%s",
+                 n, tp, op_name, pkt ? "_v" : "");
+
+        size_t offset = buffer.size();
+        if (use_reg_args) {
+            fmt(".func $s(.reg .u64 %rd3", fn_name);
+            for (uint32_t i = 0; i < n; ++i)
+                fmt(", .reg .$s v$u", tp, i);
+            put(") {\n");
+            jitc_cuda_render_warp_reduce_body(n, nullptr, vt, op, use_packet_atomics,
+                                              /* arg_mode */ 1);
+            put("    ret;\n}");
+        } else {
+            fmt(".func $s(.reg .u64 %rd3, .param .align $u .b8 vals[$u]) {\n",
+                fn_name, tsize, n * tsize);
+            jitc_cuda_render_warp_reduce_body(n, nullptr, vt, op, use_packet_atomics,
+                                              /* arg_mode */ 2);
+            put("    ret;\n}");
+        }
+        jitc_unit_capture_preamble(offset);
+
+        if (use_reg_args) {
+            fmt("    call.uni $s, (%rd3", fn_name);
+            for (uint32_t i = 0; i < n; ++i)
+                fmt(", $v", jitc_var(values[i]));
+            put(");\n");
+        } else {
+            fmt("    {\n"
+                "        .param .align $u .b8 vals[$u];\n",
+                tsize, n * tsize);
+            for (uint32_t i = 0; i < n; ++i)
+                fmt("        st.param.$s [vals+$u], $v;\n",
+                    tp, i * tsize, jitc_var(values[i]));
+            fmt("        call.uni $s, (%rd3, vals);\n"
+                "    }\n",
+                fn_name);
+        }
+        return;
+    }
+
+    jitc_cuda_render_warp_reduce_body(n, values, vt, op, use_packet_atomics,
+                                      /* arg_mode */ 0);
 }
 
 void jitc_cuda_render_simd_reduce(const Variable *v, const Variable *ptr,
