@@ -641,7 +641,7 @@ uint32_t jitc_coop_vec_accum(uint32_t target_, uint32_t target_size,
     v.type = (uint32_t) VarType::Void;
     v.size = std::max(size, jitc_var(mask)->size);
     v.backend = (uint32_t) backend;
-    v.literal = offset;
+    v.literal = ((uint64_t) jitc_flag(JitFlag::FastMath) << 32) | (uint64_t) offset;
     v.symbolic = jitc_flag(JitFlag::SymbolicScope);
     v.dep[0] = target_ptr;
     v.dep[1] = value;
@@ -750,11 +750,12 @@ uint32_t jitc_coop_vec_outer_product_accum(uint32_t target_,
 
     // The result owns the MatrixDescr (read by codegen via ``v->data``).
     struct OuterProductCallback {
-        MatrixDescr *md;
+        CoopVecOuterProductDescr *md;
         WeakRef narrow_target;
     };
 
-    auto *cb = new OuterProductCallback{ new MatrixDescr(*descr), WeakRef() };
+    auto *md = new CoopVecOuterProductDescr{ *descr, jitc_flag(JitFlag::FastMath) != 0 };
+    auto *cb = new OuterProductCallback{ md, WeakRef() };
 #if defined(DRJIT_ENABLE_METAL)
     if (needs_narrow)
         cb->narrow_target = WeakRef(target, jitc_var(target)->counter);

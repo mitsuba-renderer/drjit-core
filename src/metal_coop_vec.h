@@ -24,3 +24,7 @@ extern void jitc_metal_render_coop_vec_outer_product_accum(const Variable *v,
                                                            const Variable *a1,
                                                            const Variable *a2,
                                                            const Variable *a3);
+
+extern uint32_t jitc_metal_coop_outer_product_tg_bytes(const Variable *v,
+                                                       const Variable *a,
+                                                       const Variable *b);
