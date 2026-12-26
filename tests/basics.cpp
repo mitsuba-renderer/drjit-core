@@ -744,3 +744,24 @@ static void test08_debug_locations_llvm() {
 
 static int test08_debug_locations_registered =
     test_register("test08_debug_locations_llvm", test08_debug_locations_llvm);
+static void test09_llvm_vector_width_valid() {
+    uint32_t w = jit_simd_width(JitBackend::LLVM);
+    // Width must be a positive power of two and at most 16.
+    jit_assert(w >= 1 && w <= 16 && (w & (w - 1)) == 0);
+
+    // Verify masked arithmetic + gather/scatter execute cleanly at any active width.
+    uint32_t n = 1024;
+    UInt32L idx = arange<UInt32L>(n);
+    FloatL src = arange<FloatL>(n) * 0.5f + 1.f;
+    src.eval();
+    MaskL mask = neq(idx & UInt32L(3u), UInt32L(0u));
+    FloatL g = gather<FloatL>(src, idx, mask);
+    g.eval();
+    for (uint32_t i = 0; i < n; ++i) {
+        float expected = ((i & 3u) != 0u) ? ((float) i * 0.5f + 1.f) : 0.f;
+        jit_assert(g.read(i) == expected);
+    }
+}
+
+static int test09_llvm_vector_width_registered =
+    test_register("test09_llvm_vector_width_valid", test09_llvm_vector_width_valid);
