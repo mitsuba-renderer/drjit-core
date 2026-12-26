@@ -3336,11 +3336,20 @@ uint32_t jitc_var_scatter_packet(size_t n, uint32_t target_,
                             mode == ReduceMode::Permute ||
                             mode == ReduceMode::NoConflicts;
         } else if (op == ReduceOp::Add && jitc_is_llvm(backend)) {
+            bool local_ok =
+                (vt == VarType::Float32 || vt == VarType::Float64 ||
+                 vt == VarType::Int32 || vt == VarType::UInt32 ||
+                 vt == VarType::Int64 || vt == VarType::UInt64) &&
+                n >= 4 && n <= 32 && jitc_llvm_vector_width <= 16 &&
+                target_info.size <= 0x7fffffffu;
+            bool auto_is_expand = target_info.size <= llvm_expand_threshold;
+            bool auto_is_local  = !auto_is_expand && jit_flag(JitFlag::ScatterReduceLocal);
             use_packet_op = (mode == ReduceMode::Expand ||
                              mode == ReduceMode::Permute ||
                              mode == ReduceMode::NoConflicts ||
-                             (mode == ReduceMode::Auto &&
-                              target_info.size <= llvm_expand_threshold));
+                             (mode == ReduceMode::Auto && auto_is_expand) ||
+                             (local_ok && (mode == ReduceMode::Local ||
+                                           (mode == ReduceMode::Auto && auto_is_local))));
         } else if (jitc_is_cuda(backend)) {
             use_packet_op = (mode == ReduceMode::Permute ||
                              mode == ReduceMode::NoConflicts ||

@@ -429,12 +429,190 @@ void jitc_llvm_scatter_packet_render_function(const Variable *v0, uint32_t n,
     jitc_unit_capture_preamble(offset);
 }
 
+// Coalesce duplicate SIMD lane indices once across all channels, then issue atomicrmw
+static void jitc_llvm_scatter_packet_local_render(
+    const Variable *v, const Variable *ptr, const Variable *index,
+    const Variable *mask, const PacketScatterData *psd, uint32_t eff_n) {
+
+    const Variable *v0 = jitc_var(psd->values[0]);
+    VarType vt = (VarType) v0->type;
+    uint32_t tsize = type_size[(int) vt];
+    uint32_t w = jitc_llvm_vector_width;
+    uint32_t vec_align = tsize * w;
+    bool is_fp = jitc_is_float(vt);
+    const char *add_op  = is_fp ? "fadd" : "add";
+    const char *rmw_op  = is_fp ? "fadd" : "add";
+    const char *cmp_op  = is_fp ? "fcmp one" : "icmp ne";
+
+    fmt_intrinsic("declare i32 @llvm.cttz.i32(i32, i1)");
+    fmt_intrinsic("declare ptr @llvm.stacksave()");
+    fmt_intrinsic("declare void @llvm.stackrestore(ptr)");
+
+    size_t mark = buffer.size();
+    fmt("define internal fastcc void @drjit_scatter_add_local_$ux$H("
+        "ptr noalias %base, <$w x i32> %idx, ptr noalias %vals_soa, i$w %mask_bits) local_unnamed_addr #0 {\n"
+        "entry:\n"
+        "    %rem_p = alloca i32, align 4\n"
+        "    %idx_arr = alloca <$w x i32>, align $u\n"
+        "    store <$w x i32> %idx, ptr %idx_arr, align $u\n"
+        "    %m32 = zext i$w %mask_bits to i32\n"
+        "    store i32 %m32, ptr %rem_p, align 4\n"
+        "    br label %outer\n\n"
+        "outer:\n"
+        "    %rem = load i32, ptr %rem_p, align 4\n"
+        "    %done = icmp eq i32 %rem, 0\n"
+        "    br i1 %done, label %exit, label %pick\n\n"
+        "pick:\n"
+        "    %lead = call i32 @llvm.cttz.i32(i32 %rem, i1 true)\n"
+        "    %lead_p = getelementptr inbounds i32, ptr %idx_arr, i32 %lead\n"
+        "    %tidx = load i32, ptr %lead_p, align 4\n"
+        "    %tidx_v0 = insertelement <$w x i32> poison, i32 %tidx, i32 0\n"
+        "    %tidx_v = shufflevector <$w x i32> %tidx_v0, <$w x i32> poison, <$w x i32> $z\n"
+        "    %eq_v = icmp eq <$w x i32> %idx, %tidx_v\n"
+        "    %eq_b = bitcast <$w x i1> %eq_v to i$w\n"
+        "    %eq32 = zext i$w %eq_b to i32\n"
+        "    %peers = and i32 %rem, %eq32\n"
+        "    %nrem = xor i32 %rem, %peers\n"
+        "    store i32 %nrem, ptr %rem_p, align 4\n"
+        "    br label %ch_loop\n\n"
+        "ch_loop:\n"
+        "    %c = phi i32 [ 0, %pick ], [ %cn, %ch_next ]\n"
+        "    %ch_ptr = getelementptr inbounds <$w x $t>, ptr %vals_soa, i32 %c\n"
+        "    %ch_vec = load <$w x $t>, ptr %ch_ptr, align $u\n"
+        "    %nz_vec = $s <$w x $t> %ch_vec, zeroinitializer\n"
+        "    %nz_b = bitcast <$w x i1> %nz_vec to i$w\n"
+        "    %nz32 = zext i$w %nz_b to i32\n"
+        "    %any_nz = and i32 %peers, %nz32\n"
+        "    %do_ch = icmp ne i32 %any_nz, 0\n"
+        "    br i1 %do_ch, label %ch_reduce, label %ch_next\n\n"
+        "ch_reduce:\n"
+        "    %acc_init = extractelement <$w x $t> %ch_vec, i32 %lead\n"
+        "    %lbit = shl i32 1, %lead\n"
+        "    %p_other = xor i32 %peers, %lbit\n"
+        "    %has_other = icmp ne i32 %p_other, 0\n"
+        "    br i1 %has_other, label %peer_loop, label %do_rmw\n\n"
+        "peer_loop:\n"
+        "    %pm = phi i32 [ %p_other, %ch_reduce ], [ %pm_next, %peer_loop ]\n"
+        "    %sum_cur = phi $t [ %acc_init, %ch_reduce ], [ %sum_next, %peer_loop ]\n"
+        "    %pl = call i32 @llvm.cttz.i32(i32 %pm, i1 true)\n"
+        "    %pv = extractelement <$w x $t> %ch_vec, i32 %pl\n"
+        "    %sum_next = $s $t %sum_cur, %pv\n"
+        "    %pbit = shl i32 1, %pl\n"
+        "    %pm_next = xor i32 %pm, %pbit\n"
+        "    %pm_more = icmp ne i32 %pm_next, 0\n"
+        "    br i1 %pm_more, label %peer_loop, label %do_rmw\n\n"
+        "do_rmw:\n"
+        "    %sum_fin = phi $t [ %acc_init, %ch_reduce ], [ %sum_next, %peer_loop ]\n"
+        "    %tidx64 = zext i32 %tidx to i64\n"
+        "    %c64 = zext i32 %c to i64\n"
+        "    %off = add nuw i64 %tidx64, %c64\n"
+        "    %dst_c = getelementptr inbounds $t, ptr %base, i64 %off\n"
+        "    %old_unused = atomicrmw $s ptr %dst_c, $t %sum_fin monotonic, align $u\n"
+        "    br label %ch_next\n\n"
+        "ch_next:\n"
+        "    %cn = add nuw i32 %c, 1\n"
+        "    %ch_done = icmp eq i32 %cn, $u\n"
+        "    br i1 %ch_done, label %outer, label %ch_loop\n\n"
+        "exit:\n"
+        "    ret void\n"
+        "}",
+        eff_n, v0, 4u * w, 4u * w,
+        v0, v0, vec_align, cmp_op, v0,
+        v0,
+        v0, v0, add_op, v0,
+        v0, v0, rmw_op, v0, tsize,
+        eff_n);
+
+    jitc_unit_capture_preamble(mark);
+
+    fmt("    $v_sp = call ptr @llvm.stacksave()\n"
+        "    $v_vs = alloca [$u x <$w x $t>], align $u\n",
+        v, v, eff_n, v0, vec_align);
+    for (uint32_t c = 0; c < eff_n; ++c) {
+        const Variable *vc = jitc_var(psd->values[c]);
+        fmt("    $v_vs_$u = getelementptr inbounds [$u x <$w x $t>], ptr $v_vs, i32 0, i32 $u\n"
+            "    store <$w x $t> $v, ptr $v_vs_$u, align $u\n",
+            v, c, eff_n, v0, v, c,
+            v0, vc, v, c, vec_align);
+    }
+    fmt("    $v_mb = bitcast $V to i$w\n"
+        "    call fastcc void @drjit_scatter_add_local_$ux$H(ptr $v, $V, ptr $v_vs, i$w $v_mb)\n"
+        "    call void @llvm.stackrestore(ptr $v_sp)\n",
+        v, mask,
+        eff_n, v0, ptr, index, v, v,
+        v);
+}
+
+static void jitc_llvm_scatter_packet_direct_atomic_fallback(
+    const Variable *v, const Variable *ptr, const Variable *index,
+    const Variable *mask, const PacketScatterData *psd) {
+    uint32_t n = (uint32_t) psd->values.size();
+    uint32_t w = jitc_llvm_vector_width;
+    bool vec_ptr = (ptr->size > 1 && ptr->is_array()) || callable_depth > 0;
+    for (uint32_t c = 0; c < n; ++c) {
+        const Variable *vc = jitc_var(psd->values[c]);
+        VarType vt = (VarType) vc->type;
+        uint32_t tsz = type_size[(int) vt];
+        const char *rop = jitc_is_float(vt) ? "fadd" : "add";
+        fmt("    $v_idx_$u = add <$w x i32> $v, <", v, c, index);
+        for (uint32_t k = 0; k < w; ++k)
+            fmt("i32 $u$s", c, k + 1 < w ? ", " : ">\n");
+        for (uint32_t k = 0; k < w; ++k) {
+            fmt("    $v_m_$u_$u = extractelement $V, i32 $u\n"
+                "    br i1 $v_m_$u_$u, label %l$u_s_$u_$u, label %l$u_d_$u_$u\n"
+                "l$u_s_$u_$u:\n"
+                "    $v_i_$u_$u = extractelement <$w x i32> $v_idx_$u, i32 $u\n"
+                "    $v_val_$u_$u = extractelement $V, i32 $u\n",
+                v, c, k, mask, k,
+                v, c, k, v->reg_index, c, k, v->reg_index, c, k,
+                v->reg_index, c, k,
+                v, c, k, v, c, k,
+                v, c, k, vc, k);
+            if (vec_ptr) {
+                fmt("    $v_bp_$u_$u = extractelement $V, i32 $u\n"
+                    "    $v_p_$u_$u = getelementptr inbounds $t, ptr $v_bp_$u_$u, i32 $v_i_$u_$u\n",
+                    v, c, k, ptr, k,
+                    v, c, k, vc, v, c, k, v, c, k);
+            } else {
+                fmt("    $v_p_$u_$u = getelementptr inbounds $t, ptr $v, i32 $v_i_$u_$u\n",
+                    v, c, k, vc, ptr, v, c, k);
+            }
+            fmt("    $v_u_$u_$u = atomicrmw $s ptr $v_p_$u_$u, $t $v_val_$u_$u monotonic, align $u\n"
+                "    br label %l$u_d_$u_$u\n"
+                "l$u_d_$u_$u:\n",
+                v, c, k, rop, v, c, k, vc, v, c, k, tsz,
+                v->reg_index, c, k,
+                v->reg_index, c, k);
+        }
+    }
+}
+
 void jitc_llvm_render_scatter_packet(const Variable *v, const Variable *ptr,
                                      const Variable *index, const Variable *mask) {
     PacketScatterData *psd = (PacketScatterData *) v->data;
     uint32_t n             = (uint32_t) psd->values.size();
     const Variable *v0     = jitc_var(psd->values[0]);
     ReduceOp op            = psd->op;
+
+    if (op == ReduceOp::Add && (psd->mode == ReduceMode::Local || psd->mode == ReduceMode::Direct)) {
+        if (psd->mode == ReduceMode::Local && callable_depth == 0 &&
+            !(ptr->size > 1 && ptr->is_array()) && jitc_llvm_vector_width <= 16 &&
+            (VarType) index->type == VarType::UInt32) {
+            uint32_t eff_n = n;
+            while (eff_n > 1) {
+                const Variable *vl = jitc_var(psd->values[eff_n - 1]);
+                if (vl->is_literal() && vl->literal == 0 &&
+                    (!jitc_is_float((VarType) vl->type) || jit_flag(JitFlag::FastMath)))
+                    --eff_n;
+                else
+                    break;
+            }
+            jitc_llvm_scatter_packet_local_render(v, ptr, index, mask, psd, eff_n);
+            return;
+        }
+        jitc_llvm_scatter_packet_direct_atomic_fallback(v, ptr, index, mask, psd);
+        return;
+    }
 
     const char *op_name    = "";
     if (op == ReduceOp::Add)
