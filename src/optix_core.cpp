@@ -1,3 +1,7 @@
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <drjit-core/optix.h>
 #include <tsl/robin_map.h>
 #include "optix.h"
@@ -273,6 +277,519 @@ struct OptixCompileJob : UnitCompileJob {
     size_t log_size = sizeof(error_log);
 };
 
+
+// Inline single-instance `func_unique_*` helpers into an OptiX unit's entry
+// point on cache miss. OptiX does not inline internal PTX `.func` calls with
+// `.param .b8` byte arrays, causing ABI call-site register/param spills.
+static bool jitc_optix_inline_unique_callables(const char *src, size_t size,
+                                        std::string &out) {
+    if (!src || size == 0)
+        return false;
+
+    std::string ptx(src, size);
+    if (ptx.find("func_unique_") == std::string::npos)
+        return false;
+
+    auto is_ident = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    auto strip_comment = [](const std::string &line) -> std::string {
+        size_t p = line.find("//");
+        return (p == std::string::npos) ? line : line.substr(0, p);
+    };
+    auto trim = [](const std::string &s) -> std::string {
+        size_t a = s.find_first_not_of(" \t\r");
+        if (a == std::string::npos)
+            return {};
+        size_t b = s.find_last_not_of(" \t\r");
+        return s.substr(a, b - a + 1);
+    };
+    auto is_special_reg = [](const std::string &r) -> bool {
+        static const char *const special[] = {
+            "tid", "ntid", "laneid", "warpid", "nwarpid", "ctaid", "nctaid",
+            "smid", "nsmid", "gridid", "lanemask_eq", "lanemask_le",
+            "lanemask_lt", "lanemask_ge", "lanemask_gt", "clock", "clock64",
+            "globaltimer", "clock_hi", "dynamic_smem_size", "total_smem_size",
+            "aggr_smem_size"
+        };
+        for (const char *sp : special)
+            if (r == sp)
+                return true;
+        return r.rfind("envreg", 0) == 0 || r.rfind("pm", 0) == 0;
+    };
+    // Map PTX param/reg type to a mov-compatible register type.
+    // `u8` is used by Dr.Jit exclusively for Bool passed in 16-bit `%w` regs;
+    // true 8-bit `%b` regs (`b8`/`s8`) fail closed because PTX lacks `mov.b8`.
+    auto reg_type_for = [](const std::string &t, std::string &rt,
+                           bool &is_u8) -> bool {
+        is_u8 = false;
+        if (t == "u8") { rt = "b16"; is_u8 = true; return true; }
+        if (t == "b16" || t == "u16" || t == "s16" || t == "f16") { rt = "b16"; return true; }
+        if (t == "b32" || t == "u32" || t == "s32" || t == "f32") { rt = "b32"; return true; }
+        if (t == "b64" || t == "u64" || t == "s64" || t == "f64") { rt = "b64"; return true; }
+        return false;
+    };
+
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= ptx.size()) {
+        size_t nl = ptx.find('\n', pos);
+        if (nl == std::string::npos) {
+            lines.push_back(ptx.substr(pos));
+            break;
+        }
+        lines.push_back(ptx.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+
+    auto find_matching_brace = [&](size_t start_line) -> size_t {
+        int depth = 0;
+        bool seen = false;
+        for (size_t i = start_line; i < lines.size(); ++i) {
+            std::string code = strip_comment(lines[i]);
+            for (char c : code) {
+                if (c == '{') { ++depth; seen = true; }
+                else if (c == '}') { --depth; }
+            }
+            if (seen && depth == 0)
+                return i;
+        }
+        return lines.size();
+    };
+
+    struct FuncDef {
+        std::vector<std::pair<std::string, std::string>> reg_params;
+        std::vector<std::string> body;
+        size_t start = 0, end = 0;
+    };
+    std::unordered_map<std::string, FuncDef> funcs;
+
+    // 1. Collect eligible `.func func_unique_*` definitions in this unit's preamble
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string code = trim(strip_comment(lines[i]));
+        if (code.rfind(".func ", 0) != 0 ||
+            code.find("func_unique_") == std::string::npos)
+            continue;
+        if (code.empty() || code.back() != '{')
+            continue;
+        size_t fn_s = code.find("func_unique_");
+        size_t lp = code.find('(', fn_s);
+        size_t rp = code.rfind(')');
+        if (lp == std::string::npos || rp == std::string::npos || rp < lp)
+            continue;
+        std::string name = code.substr(fn_s, lp - fn_s);
+        std::string plist = code.substr(lp + 1, rp - lp - 1);
+
+        size_t j = find_matching_brace(i);
+        if (j >= lines.size())
+            continue;
+
+        FuncDef fd;
+        fd.start = i;
+        fd.end = j;
+        bool supported = true;
+
+        size_t pp = 0;
+        while ((pp = plist.find(".reg .", pp)) != std::string::npos) {
+            pp += 6;
+            size_t sp = plist.find(' ', pp);
+            if (sp == std::string::npos) { supported = false; break; }
+            std::string ty = plist.substr(pp, sp - pp);
+            std::string dummy;
+            bool is_u8 = false;
+            if (!reg_type_for(ty, dummy, is_u8) || is_u8) {
+                supported = false;
+                break;
+            }
+            size_t ns = sp + 1, ne = ns;
+            while (ne < plist.size() && is_ident(plist[ne]))
+                ++ne;
+            fd.reg_params.push_back({ ty, plist.substr(ns, ne - ns) });
+            pp = ne;
+        }
+
+        uint32_t ret_count = 0;
+        for (size_t k = i + 1; k < j && supported; ++k) {
+            std::string cl = trim(strip_comment(lines[k]));
+            if (cl.find("func_unique_") != std::string::npos)
+                supported = false;
+            if (cl.find(".local ") != std::string::npos ||
+                cl.find(".param ") != std::string::npos)
+                supported = false;
+            if (cl.find("ld.param.") != std::string::npos ||
+                cl.find("st.param.") != std::string::npos) {
+                if (!cl.empty() && cl[0] == '@')
+                    supported = false;
+                if (cl.find(".v2.") != std::string::npos ||
+                    cl.find(".v4.") != std::string::npos)
+                    supported = false;
+                size_t dp = cl.find(".param.");
+                if (dp != std::string::npos) {
+                    size_t ts = dp + 7, te = cl.find(' ', ts);
+                    std::string ty = (te != std::string::npos) ? cl.substr(ts, te - ts) : "";
+                    std::string dummy;
+                    bool is_u8 = false;
+                    if (!reg_type_for(ty, dummy, is_u8))
+                        supported = false;
+                    // For u8, require 16-bit %w register operand (Bool), not %b
+                    if (is_u8 && cl.find("%b") != std::string::npos)
+                        supported = false;
+                }
+            }
+            if (cl.find("ret;") != std::string::npos) {
+                if (cl != "ret;")
+                    supported = false;
+                ++ret_count;
+            }
+            fd.body.push_back(lines[k]);
+        }
+
+        if (supported && ret_count == 1 && fd.body.size() <= 2500)
+            funcs[name] = std::move(fd);
+        i = j;
+    }
+    if (funcs.empty())
+        return false;
+
+    // 2. Locate the unit's main OptiX entry point (__raygen__, __direct_callable__,
+    //    __continuation_callable__, or __intersection__)
+    size_t entry = lines.size(), eend = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string cl = trim(strip_comment(lines[i]));
+        if (cl.rfind(".entry __raygen__", 0) == 0 ||
+            cl.rfind(".entry __intersection__", 0) == 0 ||
+            cl.rfind(".visible .func ", 0) == 0) {
+            if (cl.find("__raygen__") != std::string::npos ||
+                cl.find("__intersection__") != std::string::npos ||
+                cl.find("__direct_callable__") != std::string::npos ||
+                cl.find("__continuation_callable__") != std::string::npos) {
+                entry = i;
+                eend = find_matching_brace(i);
+                break;
+            }
+        }
+    }
+    if (entry >= lines.size() || eend >= lines.size())
+        return false;
+
+    auto replace_word = [&](const std::string &text, const std::string &word,
+                            const std::string &repl) -> std::string {
+        std::string res;
+        res.reserve(text.size() + 16);
+        size_t p = 0;
+        while (p < text.size()) {
+            size_t f = text.find(word, p);
+            if (f == std::string::npos) {
+                res.append(text, p, std::string::npos);
+                break;
+            }
+            bool ok_l = (f == 0) ||
+                        (!is_ident(text[f - 1]) && text[f - 1] != '%' && text[f - 1] != '.');
+            bool ok_r = (f + word.size() >= text.size()) || !is_ident(text[f + word.size()]);
+            if (ok_l && ok_r) {
+                res.append(text, p, f - p);
+                res.append(repl);
+                p = f + word.size();
+            } else {
+                res.append(text, p, f - p + 1);
+                p = f + 1;
+            }
+        }
+        return res;
+    };
+
+    // 3. Splice eligible `call.uni func_unique_*` sites into the entry point
+    std::vector<std::string> new_entry;
+    new_entry.reserve((eend - entry) * 2);
+    uint32_t cid = 0;
+    size_t total_inlined_lines = 0;
+    constexpr size_t MAX_TOTAL_INLINED_LINES = 6000;
+    std::unordered_set<std::string> inlined_names;
+
+    for (size_t k = entry; k <= eend; ++k) {
+        std::string code = trim(strip_comment(lines[k]));
+        size_t cu = (code.rfind("call.uni ", 0) == 0) ? 0 : std::string::npos;
+        size_t fu = (cu != std::string::npos) ? code.find("func_unique_", cu) : std::string::npos;
+        if (fu != std::string::npos && k > entry) {
+            size_t fn_e = fu;
+            while (fn_e < code.size() && is_ident(code[fn_e]))
+                ++fn_e;
+            std::string fn = code.substr(fu, fn_e - fu);
+            auto fit = funcs.find(fn);
+            size_t ap_s = code.find('(', fn_e);
+            size_t ap_e = code.rfind(')');
+            if (fit != funcs.end() && ap_s != std::string::npos && ap_e != std::string::npos &&
+                total_inlined_lines + fit->second.body.size() <= MAX_TOTAL_INLINED_LINES) {
+                const FuncDef &fd = fit->second;
+                std::vector<std::string> call_args;
+                std::string argstr = code.substr(ap_s + 1, ap_e - ap_s - 1);
+                size_t p = 0;
+                while (p < argstr.size()) {
+                    size_t cm = argstr.find(',', p);
+                    std::string a = trim(argstr.substr(
+                        p, cm == std::string::npos ? std::string::npos : cm - p));
+                    if (!a.empty() && a != "in")
+                        call_args.push_back(a);
+                    if (cm == std::string::npos)
+                        break;
+                    p = cm + 1;
+                }
+                if (call_args.size() != fd.reg_params.size()) {
+                    new_entry.push_back(lines[k]);
+                    continue;
+                }
+
+                std::map<uint32_t, std::string> in_regs, out_regs;
+                bool site_ok = true;
+                int j = (int) new_entry.size() - 1;
+                std::vector<std::pair<int, std::string>> pending_rewrites;
+                while (j >= 0) {
+                    std::string sc = trim(strip_comment(new_entry[j]));
+                    if (!sc.empty() && sc[0] == '{')
+                        break;
+                    if (sc.rfind("st.param.", 0) == 0 && sc.find("[in") != std::string::npos) {
+                        size_t ts = 9, te = sc.find(' ', ts);
+                        std::string ty = (te != std::string::npos) ? sc.substr(ts, te - ts) : "", rt;
+                        bool is_u8 = false;
+                        if (!reg_type_for(ty, rt, is_u8)) { site_ok = false; break; }
+                        size_t inb = sc.find("[in");
+                        uint32_t off = (sc[inb + 3] == '+')
+                                           ? (uint32_t) strtoul(sc.c_str() + inb + 4, nullptr, 10)
+                                           : 0;
+                        if (in_regs.count(off) && in_regs[off] != rt) { site_ok = false; break; }
+                        size_t cm = sc.find(',', inb), semi = sc.rfind(';');
+                        if (cm == std::string::npos || semi == std::string::npos) { site_ok = false; break; }
+                        std::string val = trim(sc.substr(cm + 1, semi - cm - 1));
+                        if (is_u8 && val.rfind("%w", 0) != 0) { site_ok = false; break; }
+                        in_regs[off] = rt;
+                        std::string lhs = "%inl" + std::to_string(cid) + "_in" + std::to_string(off);
+                        std::string stmt = is_u8
+                            ? ("            and.b16 " + lhs + ", " + val + ", 255;")
+                            : ("            mov." + rt + " " + lhs + ", " + val + ";");
+                        pending_rewrites.push_back({ j, std::move(stmt) });
+                    } else if (sc.rfind(".param ", 0) == 0 &&
+                               (sc.find(" in[") != std::string::npos ||
+                                sc.find(" out[") != std::string::npos)) {
+                        pending_rewrites.push_back({ j, "" });
+                    }
+                    --j;
+                }
+                int blk_idx = j;
+                if (!site_ok || blk_idx < 0) {
+                    new_entry.push_back(lines[k]);
+                    continue;
+                }
+
+                std::vector<std::string> tail;
+                size_t k_after = k;
+                while (k_after + 1 <= eend) {
+                    std::string nc = trim(strip_comment(lines[k_after + 1]));
+                    if (nc.rfind("ld.param.", 0) != 0 || nc.find("[out") == std::string::npos)
+                        break;
+                    size_t ts = 9, te = nc.find(' ', ts);
+                    std::string ty = (te != std::string::npos) ? nc.substr(ts, te - ts) : "", rt;
+                    bool is_u8 = false;
+                    if (!reg_type_for(ty, rt, is_u8)) { site_ok = false; break; }
+                    size_t cm = nc.find(',', te), ob = nc.find("[out");
+                    if (cm == std::string::npos) { site_ok = false; break; }
+                    std::string dst_r = trim(nc.substr(te + 1, cm - te - 1));
+                    if (is_u8 && dst_r.rfind("%w", 0) != 0) { site_ok = false; break; }
+                    uint32_t off = (nc[ob + 4] == '+')
+                                       ? (uint32_t) strtoul(nc.c_str() + ob + 5, nullptr, 10)
+                                       : 0;
+                    if (out_regs.count(off) && out_regs[off] != rt) { site_ok = false; break; }
+                    out_regs[off] = rt;
+                    std::string rhs = "%inl" + std::to_string(cid) + "_out" + std::to_string(off);
+                    tail.push_back(is_u8
+                        ? ("            and.b16 " + dst_r + ", " + rhs + ", 255;")
+                        : ("            mov." + rt + " " + dst_r + ", " + rhs + ";"));
+                    ++k_after;
+                }
+                if (!site_ok) {
+                    new_entry.push_back(lines[k]);
+                    continue;
+                }
+
+                // Pre-validate callee param offsets/types before mutating new_entry
+                std::string pre = "i" + std::to_string(cid) + "_";
+                std::unordered_set<std::string> labels;
+                for (const std::string &bl : fd.body) {
+                    std::string bc = trim(strip_comment(bl));
+                    if (!bc.empty() && bc.back() == ':') {
+                        std::string cand = bc.substr(0, bc.size() - 1);
+                        bool ok = !cand.empty();
+                        for (char c : cand)
+                            ok &= is_ident(c);
+                        if (ok)
+                            labels.insert(cand);
+                    }
+                }
+
+                std::vector<std::string> param_decls, body_out;
+                for (size_t pi = 0; pi < fd.reg_params.size(); ++pi) {
+                    param_decls.push_back("            .reg ." + fd.reg_params[pi].first +
+                                          " %" + pre + "p_" + fd.reg_params[pi].second + ";");
+                    body_out.push_back("            mov." + fd.reg_params[pi].first +
+                                       " %" + pre + "p_" + fd.reg_params[pi].second + ", " +
+                                       call_args[pi] + ";");
+                }
+
+                for (const std::string &orig_bl : fd.body) {
+                    std::string bc = trim(strip_comment(orig_bl));
+                    if (bc.empty())
+                        continue;
+                    std::string bl = bc, r1;
+                    r1.reserve(bl.size() + 32);
+                    for (size_t c = 0; c < bl.size(); ) {
+                        if (bl[c] == '%' && c + 1 < bl.size() && is_ident(bl[c + 1])) {
+                            size_t e = c + 1;
+                            while (e < bl.size() && is_ident(bl[e]))
+                                ++e;
+                            std::string rn = bl.substr(c + 1, e - c - 1);
+                            if (is_special_reg(rn)) {
+                                r1.append(bl, c, e - c);
+                            } else {
+                                r1.push_back('%');
+                                r1.append(pre);
+                                r1.append(rn);
+                            }
+                            c = e;
+                        } else {
+                            r1.push_back(bl[c++]);
+                        }
+                    }
+                    bl = std::move(r1);
+                    for (const auto &pr : fd.reg_params)
+                        bl = replace_word(bl, pr.second, "%" + pre + "p_" + pr.second);
+                    for (const std::string &lb : labels)
+                        bl = replace_word(bl, lb, pre + lb);
+
+                    if (bl.rfind("ld.param.", 0) == 0 && bl.find("[params") != std::string::npos) {
+                        size_t ts = 9, te = bl.find(' ', ts), cm = bl.find(',', te), pbr = bl.find("[params");
+                        std::string ty = bl.substr(ts, te - ts), rt;
+                        bool is_u8 = false;
+                        if (!reg_type_for(ty, rt, is_u8)) { site_ok = false; break; }
+                        std::string dst_r = trim(bl.substr(te + 1, cm - te - 1));
+                        uint32_t off = (bl[pbr + 7] == '+')
+                                           ? (uint32_t) strtoul(bl.c_str() + pbr + 8, nullptr, 10)
+                                           : 0;
+                        if (in_regs.count(off) && in_regs[off] != rt) { site_ok = false; break; }
+                        in_regs[off] = rt;
+                        std::string rhs = "%inl" + std::to_string(cid) + "_in" + std::to_string(off);
+                        bl = is_u8
+                            ? ("            and.b16 " + dst_r + ", " + rhs + ", 255;")
+                            : ("            mov." + rt + " " + dst_r + ", " + rhs + ";");
+                    } else if (bl.rfind("st.param.", 0) == 0 && bl.find("[result") != std::string::npos) {
+                        size_t ts = 9, te = bl.find(' ', ts), rbr = bl.find("[result");
+                        std::string ty = bl.substr(ts, te - ts), rt;
+                        bool is_u8 = false;
+                        if (!reg_type_for(ty, rt, is_u8)) { site_ok = false; break; }
+                        uint32_t off = (bl[rbr + 7] == '+')
+                                           ? (uint32_t) strtoul(bl.c_str() + rbr + 8, nullptr, 10)
+                                           : 0;
+                        if (out_regs.count(off) && out_regs[off] != rt) { site_ok = false; break; }
+                        size_t cm = bl.find(',', rbr), semi = bl.rfind(';');
+                        std::string val = trim(bl.substr(cm + 1, semi - cm - 1));
+                        out_regs[off] = rt;
+                        std::string lhs = "%inl" + std::to_string(cid) + "_out" + std::to_string(off);
+                        bl = is_u8
+                            ? ("            and.b16 " + lhs + ", " + val + ", 255;")
+                            : ("            mov." + rt + " " + lhs + ", " + val + ";");
+                    } else if (bl == "ret;") {
+                        bl = "            bra.uni inl" + std::to_string(cid) + "_end;";
+                    } else {
+                        bl = "            " + bl;
+                    }
+                    body_out.push_back(std::move(bl));
+                }
+                if (!site_ok) {
+                    new_entry.push_back(lines[k]);
+                    continue;
+                }
+                body_out.push_back("        inl" + std::to_string(cid) + "_end:");
+
+                for (auto &rw : pending_rewrites)
+                    new_entry[rw.first] = std::move(rw.second);
+
+                std::vector<std::string> decls;
+                for (const auto &kv : in_regs)
+                    decls.push_back("            .reg ." + kv.second + " %inl" +
+                                    std::to_string(cid) + "_in" + std::to_string(kv.first) + ";");
+                for (const auto &kv : out_regs)
+                    decls.push_back("            .reg ." + kv.second + " %inl" +
+                                    std::to_string(cid) + "_out" + std::to_string(kv.first) + ";");
+                decls.insert(decls.end(), param_decls.begin(), param_decls.end());
+
+                new_entry.insert(new_entry.begin() + blk_idx + 1, decls.begin(), decls.end());
+                new_entry.insert(new_entry.end(), body_out.begin(), body_out.end());
+                new_entry.insert(new_entry.end(), tail.begin(), tail.end());
+
+                total_inlined_lines += fd.body.size();
+                inlined_names.insert(fn);
+                k = k_after;
+                ++cid;
+                continue;
+            }
+        }
+        new_entry.push_back(lines[k]);
+    }
+
+    if (cid == 0)
+        return false;
+
+    // 4. Prune `func_unique_*` definitions that are no longer referenced in this unit
+    std::string live_code;
+    for (const std::string &nl : new_entry)
+        live_code += strip_comment(nl) + "\n";
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i >= entry && i <= eend)
+            continue;
+        bool in_def = false;
+        for (const std::string &fn : inlined_names) {
+            const auto &fd = funcs[fn];
+            if (i >= fd.start && i <= fd.end) { in_def = true; break; }
+        }
+        std::string c = trim(strip_comment(lines[i]));
+        if (!in_def && c.rfind(".func ", 0) != 0)
+            live_code += c + "\n";
+    }
+    std::unordered_set<std::string> dead_funcs;
+    for (const std::string &fn : inlined_names)
+        if (live_code.find(fn) == std::string::npos)
+            dead_funcs.insert(fn);
+
+    out.clear();
+    out.reserve(ptx.size() + 4096);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i == entry) {
+            for (const std::string &nl : new_entry) {
+                out.append(nl);
+                out.push_back('\n');
+            }
+            i = eend;
+            continue;
+        }
+        bool skip = false;
+        std::string c = trim(strip_comment(lines[i]));
+        for (const std::string &fn : dead_funcs) {
+            const auto &fd = funcs[fn];
+            if (i >= fd.start && i <= fd.end) { i = fd.end; skip = true; break; }
+            if (c.rfind(".func ", 0) == 0 && c.find(fn + "(") != std::string::npos &&
+                !c.empty() && c.back() == ';') {
+                skip = true;
+                break;
+            }
+        }
+        if (skip)
+            continue;
+        out.append(lines[i]);
+        if (i + 1 < lines.size())
+            out.push_back('\n');
+    }
+    return true;
+}
+
 bool jitc_optix_compile(ThreadState *ts, Kernel &kernel) {
     if (!optixModuleCreateWithTasks)
         jitc_fail("jit_optix_compile(): OptiX not initialized, make sure "
@@ -305,6 +822,7 @@ bool jitc_optix_compile(ThreadState *ts, Kernel &kernel) {
 
     size_t n_units = 1 + callable_units.size();
     std::vector<OptixCompileJob> jobs(n_units);
+    std::vector<std::string> inlined_sources(n_units);
     std::vector<uint32_t> misses;
 
     for (size_t i = 0; i < n_units; ++i) {
@@ -318,6 +836,18 @@ bool jitc_optix_compile(ThreadState *ts, Kernel &kernel) {
             job.mod = (OptixModule) artifact.ptr[0];
             job.pg = (OptixProgramGroup) artifact.ptr[1];
             continue;
+        }
+
+        if (!jit_flag(JitFlag::Debug) &&
+            jitc_optix_inline_unique_callables(job.source, job.source_size,
+                                               inlined_sources[i])) {
+            job.source = inlined_sources[i].data();
+            job.source_size = inlined_sources[i].size();
+            if (unlikely(jit_flag(JitFlag::KernelHistory))) {
+                UnitBuilder *unit = jitc_unit_at(i);
+                unit->src.clear();
+                unit->src.put(job.source, job.source_size);
+            }
         }
 
         misses.push_back((uint32_t) i);
