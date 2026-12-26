@@ -202,10 +202,12 @@ static void jitc_cuda_emit_peer_reduce(uint32_t n, const char *tp,
         "        bra reduce_partial_loop;\n\n");
 }
 
-/// Let the leader lane atomically combine ``%q0_<n>`` into ``[%rd3]``.
-/// Uses packet atomics if ``use_packet_atomics`` is set.
+/// Let the leader lane atomically combine ``%q0_<m>`` into ``[%rd3]``, using
+/// ``active_ch`` (when non-null) to map compact slots back to original packet
+/// channel offsets. Uses packet atomics if ``use_packet_atomics`` is set.
 static void jitc_cuda_emit_leader_atomics(uint32_t n, VarType vt, const char *tp,
-                                          ReduceOp op, bool use_packet_atomics) {
+                                          ReduceOp op, bool use_packet_atomics,
+                                          const std::vector<uint32_t> *active_ch = nullptr) {
     // Emulated float min/max atomics have no vectorized counterpart
     bool emulated = jitc_cuda_atomic_minmax_emulated(vt, op);
     const char *op_name = cuda_reduce_op_name[(int) op];
@@ -220,19 +222,64 @@ static void jitc_cuda_emit_leader_atomics(uint32_t n, VarType vt, const char *tp
         per_atomic = bytes_per_atomic / tsize;
     }
 
-    for (uint32_t base = 0; base < n; base += per_atomic) {
-        if (emulated) {
-            fmt("        mov.$s %red_val, %q0_$u;\n", type_name_ptx_bin[(int) vt], base);
-            jitc_cuda_render_atomic_minmax(vt, op, base * tsize, true);
-        } else if (per_atomic == 1) {
-            fmt("        @%leader red.global.$s.$s [%rd3+$u], %q0_$u;\n",
-                op_name, tp, base * tsize, base);
-        } else {
-            fmt("        @%leader red.global.v$u.$s.$s [%rd3+$u], {",
-                per_atomic, tp, op_name, base * tsize);
-            for (uint32_t i = 0; i < per_atomic; ++i)
-                fmt("%q0_$u$s", base + i, i + 1 < per_atomic ? ", " : "");
-            put("};\n");
+    if (!active_ch || active_ch->size() == n) {
+        for (uint32_t base = 0; base < n; base += per_atomic) {
+            if (emulated) {
+                fmt("        mov.$s %red_val, %q0_$u;\n", type_name_ptx_bin[(int) vt], base);
+                jitc_cuda_render_atomic_minmax(vt, op, base * tsize, true);
+            } else if (per_atomic == 1) {
+                fmt("        @%leader red.global.$s.$s [%rd3+$u], %q0_$u;\n",
+                    op_name, tp, base * tsize, base);
+            } else {
+                fmt("        @%leader red.global.v$u.$s.$s [%rd3+$u], {",
+                    per_atomic, tp, op_name, base * tsize);
+                for (uint32_t i = 0; i < per_atomic; ++i)
+                    fmt("%q0_$u$s", base + i, i + 1 < per_atomic ? ", " : "");
+                put("};\n");
+            }
+        }
+        return;
+    }
+
+    uint32_t m = (uint32_t) active_ch->size();
+    if (per_atomic == 1 || emulated) {
+        for (uint32_t k = 0; k < m; ++k) {
+            uint32_t ch = (*active_ch)[k];
+            if (emulated) {
+                fmt("        mov.$s %red_val, %q0_$u;\n", type_name_ptx_bin[(int) vt], k);
+                jitc_cuda_render_atomic_minmax(vt, op, ch * tsize, true);
+            } else {
+                fmt("        @%leader red.global.$s.$s [%rd3+$u], %q0_$u;\n",
+                    op_name, tp, ch * tsize, k);
+            }
+        }
+    } else {
+        std::vector<uint32_t> slot_of(n, UINT32_MAX);
+        for (uint32_t k = 0; k < m; ++k)
+            slot_of[(*active_ch)[k]] = k;
+
+        for (uint32_t base = 0; base < n; base += per_atomic) {
+            bool all_active = true, any_active = false;
+            for (uint32_t i = 0; i < per_atomic; ++i) {
+                bool act = slot_of[base + i] != UINT32_MAX;
+                all_active &= act;
+                any_active |= act;
+            }
+            if (!any_active)
+                continue;
+            if (all_active) {
+                fmt("        @%leader red.global.v$u.$s.$s [%rd3+$u], {",
+                    per_atomic, tp, op_name, base * tsize);
+                for (uint32_t i = 0; i < per_atomic; ++i)
+                    fmt("%q0_$u$s", slot_of[base + i], i + 1 < per_atomic ? ", " : "");
+                put("};\n");
+            } else {
+                for (uint32_t i = 0; i < per_atomic; ++i) {
+                    if (slot_of[base + i] != UINT32_MAX)
+                        fmt("        @%leader red.global.$s.$s [%rd3+$u], %q0_$u;\n",
+                            op_name, tp, (base + i) * tsize, slot_of[base + i]);
+                }
+            }
         }
     }
 }
@@ -243,19 +290,73 @@ static void jitc_cuda_emit_leader_atomics(uint32_t n, VarType vt, const char *tp
 /// ``%rd3``.  Uses packet atomics if ``use_packet_atomics`` is set.
 void jitc_cuda_render_warp_reduce(uint32_t n, const uint32_t *values, VarType vt,
                                   ReduceOp op, bool use_packet_atomics) {
+    // Drop compile-time literal-zero channels for additive reductions (e.g.,
+    // padded texture channels such as 27->32 SH coefficients or 3->4 RGB).
+    std::vector<uint32_t> active_ch;
+    active_ch.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const Variable *vi = jitc_var(values[i]);
+        if (op == ReduceOp::Add &&
+            (!jitc_is_float(vt) || jit_flag(JitFlag::FastMath)) &&
+            vi->is_literal() && vi->literal == 0)
+            continue;
+        active_ch.push_back(i);
+    }
+    if (active_ch.empty())
+        return;
+
+    uint32_t m         = (uint32_t) active_ch.size();
+    VarType orig_vt    = vt;
     const char *tp     = jitc_cuda_reduce_tp(vt, op),
                *op_ftz = jitc_cuda_reduce_op_ftz(vt, op);
-    uint32_t tsize = type_size[(int) vt];
-    bool is64 = tsize == 8;
+    uint32_t tsize     = type_size[(int) vt];
+    bool is64          = tsize == 8;
+    bool is_float      = orig_vt == VarType::Float32 || orig_vt == VarType::Float64;
+    bool zero_skip     = (op == ReduceOp::Add) &&
+                         ((!is_float && (orig_vt == VarType::Int32 || orig_vt == VarType::UInt32 ||
+                                         orig_vt == VarType::Int64 || orig_vt == VarType::UInt64)) ||
+                          (is_float && jit_flag(JitFlag::FastMath)));
 
     put("    {\n");
-    jitc_cuda_declare_warp_regs(n, tp, is64);
+    jitc_cuda_declare_warp_regs(m, tp, is64);
     if (jitc_cuda_atomic_minmax_emulated(vt, op))
         jitc_cuda_declare_atomic_minmax(vt);
     put("\n");
 
-    for (uint32_t i = 0; i < n; ++i)
-        fmt("        mov.$s %q0_$u, $v;\n", tp, i, jitc_var(values[i]));
+    for (uint32_t k = 0; k < m; ++k)
+        fmt("        mov.$s %q0_$u, $v;\n", tp, k, jitc_var(values[active_ch[k]]));
+
+    // Skip lanes whose additive contribution is identically zero (+/-0.0 for
+    // floats; preserves NaN/Inf/subnormals since bits 0..30/0..62 are non-zero).
+    if (zero_skip) {
+        if (!is64) {
+            put("        {\n"
+                "            .reg .b32 %z_acc, %z_tmp;\n"
+                "            .reg .pred %z_skip;\n"
+                "            mov.b32 %z_acc, %q0_0;\n");
+            for (uint32_t k = 1; k < m; ++k)
+                fmt("            mov.b32 %z_tmp, %q0_$u;\n"
+                    "            or.b32 %z_acc, %z_acc, %z_tmp;\n", k);
+            if (is_float)
+                put("            and.b32 %z_acc, %z_acc, 0x7fffffff;\n");
+            put("            setp.eq.u32 %z_skip, %z_acc, 0;\n"
+                "            @%z_skip bra reduce_skip;\n"
+                "        }\n");
+        } else {
+            put("        {\n"
+                "            .reg .b64 %z_acc, %z_tmp;\n"
+                "            .reg .pred %z_skip;\n"
+                "            mov.b64 %z_acc, %q0_0;\n");
+            for (uint32_t k = 1; k < m; ++k)
+                fmt("            mov.b64 %z_tmp, %q0_$u;\n"
+                    "            or.b64 %z_acc, %z_acc, %z_tmp;\n", k);
+            if (is_float)
+                put("            and.b64 %z_acc, %z_acc, 0x7fffffffffffffff;\n");
+            put("            setp.eq.u64 %z_skip, %z_acc, 0;\n"
+                "            @%z_skip bra reduce_skip;\n"
+                "        }\n");
+        }
+    }
 
     jitc_cuda_emit_warp_match(log2i_ceil(tsize));
 
@@ -265,14 +366,16 @@ void jitc_cuda_render_warp_reduce(uint32_t n, const uint32_t *values, VarType vt
     // If the warp is fully coherent, do a normal butterfly reduction and scatter
     put("        mov.b32 %index, %laneid;\n"
         "        setp.eq.u32 %leader, %index, 0;\n");
-    jitc_cuda_emit_butterfly(n, tp, op_ftz, is64, 32, "31", "%active");
+    jitc_cuda_emit_butterfly(m, tp, op_ftz, is64, 32, "31", "%active");
 
     // Otherwise, do a reduction within segments
     put("        bra reduce_done;\n\n"
         "    reduce_partial:\n");
-    jitc_cuda_emit_peer_reduce(n, tp, op_ftz, is64);
+    jitc_cuda_emit_peer_reduce(m, tp, op_ftz, is64);
     put("    reduce_done:\n");
-    jitc_cuda_emit_leader_atomics(n, vt, tp, op, use_packet_atomics);
+    jitc_cuda_emit_leader_atomics(n, vt, tp, op, use_packet_atomics, &active_ch);
+    if (zero_skip)
+        put("    reduce_skip:\n");
     put("    }\n");
 }
 

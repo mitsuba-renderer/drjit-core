@@ -249,6 +249,15 @@ void jitc_cuda_render_scatter_reduce_packet(const Variable *v,
         const char *tp = jitc_cuda_reduce_tp(vt, op);
 
         for (uint32_t i = 0; i < count; i += vars_per_it) {
+            if (op == ReduceOp::Add && (!jitc_is_float(vt) || jit_flag(JitFlag::FastMath))) {
+                bool all_lit_zero = true;
+                for (uint32_t j = 0; j < vars_per_it; j++) {
+                    const Variable *vj = jitc_var(values[i + j]);
+                    all_lit_zero &= vj->is_literal() && vj->literal == 0;
+                }
+                if (all_lit_zero)
+                    continue;
+            }
             uint32_t byte_offset = i * tsize;
 
             if (is_masked)
@@ -316,12 +325,15 @@ void jitc_cuda_render_scatter_reduce_packet(const Variable *v,
         }
 
         for (uint32_t i = 0; i < count; i++){
+            const Variable *vi = jitc_var(values[i]);
+            if (op == ReduceOp::Add && (!jitc_is_float(vt) || jit_flag(JitFlag::FastMath)) && vi->is_literal() && vi->literal == 0)
+                continue;
             if (is_masked)
                 fmt("    @$v ", mask);
             else
                 put("        ");
             fmt("red.global.$s$s.$s [%rd3+$u], $v;\n",
-                op_name, qualifier, tp, i * tsize, jitc_var(values[i]));
+                op_name, qualifier, tp, i * tsize, vi);
         }
     }
 }
