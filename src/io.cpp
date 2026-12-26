@@ -142,7 +142,6 @@ static CacheKindInfo jitc_cache_kinds[] = {
     { DRJIT_OBJECT_SUFFIX, lz4_dict_object },
 #if defined(DRJIT_ENABLE_METAL)
     { "air.metallib", lz4_dict_metallib },
-    { "func.metallib", lz4_dict_metallib },
     { "pso.metallib", lz4_dict_mpso },
 #endif
 };

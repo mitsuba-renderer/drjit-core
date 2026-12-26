@@ -455,14 +455,12 @@ static void jitc_metal_unit_release(UnitArtifact &a) {
 // Metal caches compiled shaders in ``$DARWIN_USER_CACHE_DIR/com.apple.metal``,
 // but that cache saturates at around a gigabyte and then drops its largest
 // entries after a handful of unrelated insertions. Dr.Jit therefore maintains
-// its own cache in ``~/.drjit``, at three granularities:
+// its own cache in ``~/.drjit``, at two granularities:
 //
 //  - ``MetalLibrary`` (``.air.metallib``): a library image produced by the
-//    MSL front end, per unit
-//  - ``MetalFunction`` (``.func.metallib``): a binary archive holding one
-//    callable's device-specialized machine code (the back-end result), per unit
+//    MSL front end, per unit (entry and AIR-linked callables/isect functions)
 //  - ``MetalPipeline`` (``.pso.metallib``): a binary archive holding a
-//    kernel's pipeline machine code
+//    kernel's linked pipeline machine code
 
 /// Cleared once the library image cannot be exported, which disables AIR
 /// caching for the remainder of the process (archives still work).
@@ -642,7 +640,8 @@ static void jitc_metal_archive_store_async(id<MTLBinaryArchive> archive,
 
 /// Fold device identity, OS build, and cache version into a disk-cache key.
 static XXH128_hash_t jitc_metal_disk_key(id<MTLDevice> dev,
-                                         XXH128_hash_t hash) {
+                                         XXH128_hash_t hash,
+                                         uint32_t salt = 0) {
     // A seeded reset consults the previous state, so it must be initialized
     XXH3_state_t xs;
     XXH3_INITSTATE(&xs);
@@ -658,6 +657,8 @@ static XXH128_hash_t jitc_metal_disk_key(id<MTLDevice> dev,
     const char *os =
         NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String;
     XXH3_128bits_update(&xs, os, std::strlen(os));
+    if (salt)
+        XXH3_128bits_update(&xs, &salt, sizeof(salt));
 
     return XXH3_128bits_digest(&xs);
 }
@@ -665,94 +666,17 @@ static XXH128_hash_t jitc_metal_disk_key(id<MTLDevice> dev,
 /// State of one per-unit compilation (see jitc_metal_kernel_compile())
 struct MetalCompileJob : UnitCompileJob {
     XXH128_hash_t disk_key;        // device/OS-salted unit hash
-    std::vector<uint8_t> bfn_data; // serialized binary-function archive
     id<MTLLibrary> library = nil;
     id<MTLFunction> function = nil;
     NSError *error = nil;
     bool hit = false;              // served by the in-memory unit cache
     bool from_disk = false;        // library came from a disk entry
-    bool bfn_hit = false;          // binary function came from a disk archive
 };
 
-/// Instantiate the function described by ``fd`` with machine code required
-/// to come from ``ar`` (``FailOnBinaryArchiveMiss`` makes a hit provable)
-static id<MTLFunction> jitc_metal_function_from_archive(id<MTLLibrary> lib,
-                                                        MTLFunctionDescriptor *fd,
-                                                        id<MTLBinaryArchive> ar,
-                                                        NSError **e) {
-    MTLFunctionDescriptor *fd2 = [fd copy];
-    fd2.binaryArchives = @[ ar ];
-    if (@available(macOS 15.0, *))
-        fd2.options = MTLFunctionOptionCompileToBinary |
-                      MTLFunctionOptionFailOnBinaryArchiveMiss;
-    return [lib newFunctionWithDescriptor:fd2 error:e];
-}
-
-/// Produce the device-specialized binary function of one callable unit from
-/// its (compiled or cached) library. Prefers a previously serialized archive;
-/// otherwise compiles once into a fresh archive so the result can be stored
-/// without a second back-end pass. Runs concurrently on the nanothread pool.
-static void jitc_metal_build_binary_function(id<MTLDevice> dev,
-                                             MetalCompileJob *jp) {
-    id<MTLLibrary> lib = jp->library;
-
-    MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
-    fd.name = @(jp->symbol);
-    fd.options = MTLFunctionOptionCompileToBinary;
-
-    // 1. Reuse a previously serialized binary-function archive
-    if (!jp->bfn_data.empty()) {
-        id<MTLBinaryArchive> ar = jitc_metal_archive_from_data(dev, jp->bfn_data);
-        if (ar) {
-            NSError *e = nil;
-            id<MTLFunction> f = jitc_metal_function_from_archive(lib, fd, ar, &e);
-            if (f) {
-                jp->function = f;
-                jp->bfn_hit = true;
-                return;
-            }
-            jitc_log(Debug, "jit_metal_kernel_compile(): binary-function "
-                            "archive did not apply to \"%s\": %s",
-                     jp->symbol,
-                     e ? e.localizedDescription.UTF8String : "<unknown>");
-        }
-    }
-
-    // 2. Compile into a fresh archive, then instantiate from it (one back-end
-    //    pass total), and persist the archive
-    if (jitc_cache_writable()) {
-        NSError *e = nil;
-        id<MTLBinaryArchive> ar = [dev
-            newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new]
-                                     error:&e];
-        if (ar && [ar addFunctionWithDescriptor:fd library:lib error:&e]) {
-            id<MTLFunction> f = jitc_metal_function_from_archive(lib, fd, ar, &e);
-            if (f) {
-                jp->function = f;
-                std::vector<uint8_t> data;
-                if (jitc_metal_archive_data(ar, data))
-                    jitc_cache_blob_store_async(CacheKind::MetalFunction,
-                                                jp->disk_key, std::move(data));
-                return;
-            }
-        }
-        jitc_log(Debug, "jit_metal_kernel_compile(): could not archive the "
-                        "binary function \"%s\" (%s), compiling directly.",
-                 jp->symbol, e ? e.localizedDescription.UTF8String : "<unknown>");
-    }
-
-    // 3. Plain compile (nothing persisted)
-    NSError *e = nil;
-    jp->function = [lib newFunctionWithDescriptor:fd error:&e];
-    if (!jp->function)
-        jp->error = e;
-}
-
-/// Compile a compilation unit (if not loaded from disk) and persist its AIR
-/// image, then fetch its entry point or build a device-specialized binary
-/// function. Runs concurrently on the nanothread pool.
+/// Compile a compilation unit (if not loaded from disk), persist its AIR
+/// image, and fetch its MTLFunction (linked from AIR at PSO creation).
 static void jitc_metal_compile_unit(id<MTLDevice> dev, MTLCompileOptions *opts,
-                                    MetalCompileJob *jp, bool entry) {
+                                    MetalCompileJob *jp) {
     @autoreleasepool {
         if (!jp->from_disk) {
             NSString *src =
@@ -777,10 +701,7 @@ static void jitc_metal_compile_unit(id<MTLDevice> dev, MTLCompileOptions *opts,
             }
         }
 
-        if (entry)
-            jp->function = [jp->library newFunctionWithName:@(jp->symbol)];
-        else
-            jitc_metal_build_binary_function(dev, jp);
+        jp->function = [jp->library newFunctionWithName:@(jp->symbol)];
     }
 }
 
@@ -859,8 +780,7 @@ bool jitc_metal_kernel_compile(ThreadState *ts, Kernel &kernel) {
 
             // Compile the unit-cache misses concurrently
             if (n_misses > 0) {
-                // Disk cache probes: per-unit AIR images, and the binary-
-                // function archives of the callables
+                // Disk cache probes: per-unit AIR images
                 for (size_t i = 0; i < n_units; ++i) {
                     MetalCompileJob &job = jobs[i];
                     if (job.hit)
@@ -870,26 +790,19 @@ bool jitc_metal_kernel_compile(ThreadState *ts, Kernel &kernel) {
                     if (jitc_cache_blob_load(CacheKind::MetalLibrary,
                                              job.disk_key, data)) {
                         id<MTLLibrary> l = jitc_metal_library_from_data(dev, data);
-                        if (l && (i != 0 ||
-                                  (job.function =
-                                       [l newFunctionWithName:@(job.symbol)]))) {
+                        if (l && (job.function =
+                                      [l newFunctionWithName:@(job.symbol)])) {
                             job.library = l;
                             job.from_disk = true;
                         }
                     }
 
-                    if (i != 0)
-                        jitc_cache_blob_load(CacheKind::MetalFunction,
-                                             job.disk_key, job.bfn_data);
                 }
 
-                // The entry unit only needs its plain function (the PSO
-                // compute function); callables continue into a binary-
-                // function build even when the library came from disk.
                 std::vector<uint32_t> pending;
                 for (size_t i = 0; i < n_units; ++i) {
                     const MetalCompileJob &job = jobs[i];
-                    if (job.hit || (i == 0 && job.from_disk))
+                    if (job.hit || job.from_disk)
                         continue;
                     pending.push_back((uint32_t) i);
                 }
@@ -900,8 +813,7 @@ bool jitc_metal_kernel_compile(ThreadState *ts, Kernel &kernel) {
                         pending,
                         [&](uint32_t i) { return jobs_p[i].source_size; },
                         [&](uint32_t i) {
-                            jitc_metal_compile_unit(dev, opts, &jobs_p[i],
-                                                    i == 0);
+                            jitc_metal_compile_unit(dev, opts, &jobs_p[i]);
                         });
                 }
 
@@ -945,14 +857,14 @@ bool jitc_metal_kernel_compile(ThreadState *ts, Kernel &kernel) {
 
             if (linked_fns.count > 0) {
                 MTLLinkedFunctions *lf = [MTLLinkedFunctions new];
-                lf.binaryFunctions = linked_fns;
+                lf.functions = linked_fns;
                 desc.linkedFunctions = lf;
             }
 
             // Pipeline machine code is cached in a per-kernel binary archive.
             // ``FailOnBinaryArchiveMiss`` ensures that pipeline creation
             // reuses the archived code or fails instead of recompiling.
-            XXH128_hash_t pso_key = jitc_metal_disk_key(dev, khash);
+            XXH128_hash_t pso_key = jitc_metal_disk_key(dev, khash, linked_fns.count > 0 ? 1u : 0u);
 
             {
                 std::vector<uint8_t> data;
@@ -1055,11 +967,9 @@ bool jitc_metal_kernel_compile(ThreadState *ts, Kernel &kernel) {
 
         // Report a soft miss when every unit and the pipeline were
         // reconstructed from the in-memory or disk caches
-        bool all_cached = pso_from_archive &&
-                          (jobs[0].hit || jobs[0].from_disk);
-        for (size_t i = 1; i < n_units; ++i)
-            all_cached &= jobs[i].hit ||
-                          (jobs[i].from_disk && jobs[i].bfn_hit);
+        bool all_cached = pso_from_archive;
+        for (size_t i = 0; i < n_units; ++i)
+            all_cached &= jobs[i].hit || jobs[i].from_disk;
         return all_cached;
     }
 }
