@@ -2485,6 +2485,20 @@ uint32_t jitc_var_simd_reduce(ReduceOp op, uint32_t index, uint32_t *block_size)
     return target.release();
 }
 
+/// Evaluate a boolean array for jitc_any()/jitc_all(). These reduce booleans
+/// as 32-bit words and pad the input in place to a multiple of 4 bytes, which
+/// is only valid for memory allocated by Dr.Jit. Copy mapped memory
+/// (``jit_var_mem_map(.., free=0)``, e.g. a zero-copy NumPy array) when its
+/// size or alignment would require this.
+static Ref jitc_var_reduce_bool_input(uint32_t index) {
+    jitc_var_eval(index);
+    const Variable *v = jitc_var(index);
+    if (v->retain_data &&
+        (v->size % 4 != 0 || (uintptr_t) v->data % 4 != 0))
+        return steal(jitc_var_copy(index));
+    return borrow(index);
+}
+
 bool jitc_var_any(uint32_t index) {
     if (!index)
         return false;
@@ -2500,8 +2514,8 @@ bool jitc_var_any(uint32_t index) {
     if (v->is_literal())
         return (bool) v->literal;
 
-    if (jitc_var_eval(index))
-        v = jitc_var(index);
+    Ref input = jitc_var_reduce_bool_input(index);
+    v = jitc_var(input);
 
     return jitc_any((JitBackend) v->backend, (uint8_t *) v->data, v->size);
 }
@@ -2524,8 +2538,8 @@ uint32_t jitc_var_any_async(JitBackend backend, uint32_t index) {
 
     uint8_t *mem = (uint8_t *) jitc_malloc(backend, 4);
 
-    jitc_var_eval(index);
-    v = jitc_var(index);
+    Ref input = jitc_var_reduce_bool_input(index);
+    v = jitc_var(input);
 
     jitc_any_async(backend, (uint8_t *) v->data, v->size, mem);
 
@@ -2544,8 +2558,8 @@ bool jitc_var_all(uint32_t index) {
     if (v->is_literal())
         return (bool) v->literal;
 
-    if (jitc_var_eval(index))
-        v = jitc_var(index);
+    Ref input = jitc_var_reduce_bool_input(index);
+    v = jitc_var(input);
 
     return jitc_all((JitBackend) v->backend, (uint8_t *) v->data, v->size);
 }
@@ -2565,8 +2579,8 @@ uint32_t jitc_var_all_async(JitBackend backend, uint32_t index) {
 
     uint8_t *mem = (uint8_t *) jitc_malloc(backend, 4);
 
-    jitc_var_eval(index);
-    v = jitc_var(index);
+    Ref input = jitc_var_reduce_bool_input(index);
+    v = jitc_var(input);
 
     jitc_all_async(backend, (uint8_t *) v->data, v->size, mem);
 
