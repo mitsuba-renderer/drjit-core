@@ -63,6 +63,14 @@ std::vector<CallData *> calls_assembled;
 /// This global field stores the running call data state during compilation
 CallBufferState call_buffer;
 
+void CallBufferState::release_getters() {
+    for (GetterData *gd : getters) {
+        gd->header_offset = (uint32_t) -1;
+        jitc_var_dec_ref(gd->id);
+    }
+    getters.clear();
+}
+
 /// Scratch buffer holding one call's offset table. Used in jitc_call_update().
 static std::vector<uint64_t> offset_entries;
 
@@ -127,7 +135,7 @@ void jitc_call_layout_params(const ThreadState *ts, uint32_t &align,
 
 void jitc_call_capture_entry(AggregationEntry *p, const Variable *v,
                              uint32_t offset) {
-    bool is_pointer = (VarType) v->type == VarType::Pointer;
+    bool is_pointer = v->is_literal() && (VarType) v->type == VarType::Pointer;
     p->offset        = offset;
     p->size          = is_pointer ? (int16_t) 8 : (int16_t) -(int) type_size[v->type];
     p->resource_kind = is_pointer ? (uint16_t) v->resource_kind() : (uint16_t) 0;
@@ -449,6 +457,54 @@ void jitc_var_call(const char *name, bool symbolic, uint32_t self,
     }
 
     // =====================================================
+    // 3b. Devirtualize scalar literal / evaluated outputs
+    // =====================================================
+
+    // Lower outputs where every instance returns a scalar literal or non-dirty
+    // evaluated variable: uniform values fold via 'jitc_var_and()', while
+    // per-instance values lower to 'jitc_var_call_getter()'.
+    std::vector<Ref> devirt_out(n_out);
+    uint32_t n_devirt = 0;
+    if (optimize) {
+        std::vector<uint32_t> getter_values;
+
+        for (uint32_t j = 0; j < n_out; ++j) {
+            uint32_t first = inner_out[j];
+            const Variable *v0 = jitc_var(first);
+            VarType vt = (VarType) v0->type;
+            bool uniform = true,
+                 scalar_value = true;
+
+            for (uint32_t i = 0; i < n_inst; ++i) {
+                uint32_t idx = inner_out[i * n_out + j];
+                const Variable *vi = jitc_var(idx);
+                if (!(vi->is_literal() || vi->is_evaluated()) ||
+                    vi->is_array() || vi->is_dirty()) {
+                    scalar_value = false;
+                    break;
+                }
+                uniform &= idx == first ||
+                           (v0->is_literal() && vi->is_literal() &&
+                            v0->literal == vi->literal);
+            }
+
+            if (!scalar_value)
+                continue;
+
+            if (uniform) {
+                devirt_out[j] = steal(jitc_var_and(first, mask));
+            } else {
+                getter_values.resize(max_inst_id);
+                for (uint32_t i = 0; i < n_inst; ++i)
+                    getter_values[inst_id[i] - 1] = inner_out[i * n_out + j];
+                devirt_out[j] = steal(jitc_var_call_getter(
+                    vt, max_inst_id, getter_values.data(), self, mask));
+            }
+            n_devirt++;
+        }
+    }
+
+    // =====================================================
     // 3. Stash information about inputs and outputs
     // =====================================================
     //
@@ -522,8 +578,10 @@ void jitc_var_call(const char *name, bool symbolic, uint32_t self,
 
         uint32_t slot_start = (uint32_t) call->slots.size();
 
-        for (uint32_t j = 0; j < n_out; ++j)
-            jitc_var_call_analyze(call.get(), i, inner_out[j + i * n_out]);
+        for (uint32_t j = 0; j < n_out; ++j) {
+            if (!devirt_out[j])
+                jitc_var_call_analyze(call.get(), i, inner_out[j + i * n_out]);
+        }
 
         for (uint32_t j = checkpoints[i]; j != checkpoints[i + 1]; ++j)
             jitc_var_call_analyze(call.get(), i,
@@ -563,32 +621,22 @@ void jitc_var_call(const char *name, bool symbolic, uint32_t self,
     // 6. Create output variables
     // =====================================================
 
-    // Optimize calling conventions by reordering inputs
-    uint32_t n_devirt = 0;
-
     call->inner_out.resize(n_inner_out, 0);
 
     for (uint32_t i = 0; i < n_out; ++i) {
-        uint32_t index = inner_out[i];
-        const Variable *v = jitc_var(index);
-
-        bool uniform = true;
         for (uint32_t j = 0; j < n_inst; ++j) {
             uint32_t index2 = inner_out[j * n_out + i];
-            uniform &= index == index2;
             jitc_var_inc_ref(index2);
             call->inner_out[j * n_out + i] = index2;
         }
 
-        // Devirtualize uniform scalar literals when optimizations are enabled
-        if (uniform && optimize && v->is_literal()) {
-            out[i] = jitc_var_and(index, mask);
-            n_devirt++;
+        if (devirt_out[i]) {
+            out[i] = devirt_out[i].release();
             call->outer_out.push_back(WeakRef());
         } else {
-
             uint32_t out_index =
-                jitc_var_new_node_1(backend, VarKind::CallOutput, (VarType) v->type,
+                jitc_var_new_node_1(backend, VarKind::CallOutput,
+                                    (VarType) jitc_var(inner_out[i])->type,
                                     size, symbolic, call_v, jitc_var(call_v), i);
             Variable *v2 = jitc_var(out_index);
             v2->literal = i;
@@ -747,17 +795,22 @@ uint32_t jitc_var_call_getter(VarType type, uint32_t count,
 void jitc_var_call_getter_assemble(Variable *v, const Variable *index,
                                    const Variable *mask) {
     GetterData *gd = (GetterData *) v->data;
-    uint32_t tsize = type_size[(int) gd->type];
 
-    // The header region is physically first, so 'header_offset' is the table's
-    // absolute byte offset. Round up to 8 bytes to keep later u64 tables aligned.
-    gd->header_offset = call_buffer.fused_offset_size;
-    call_buffer.fused_offset_size += align_up((gd->count + 1) * tsize, 8u);
+    // Reserve a header slice once per kernel: the same scalar CallGetter can be
+    // emitted multiple times (e.g. both at top level and inline inside callables).
+    if (gd->header_offset == (uint32_t) -1) {
+        uint32_t tsize = type_size[(int) gd->type];
 
-    // Keep the node (hence its value references, hence the source data) alive
-    // through the aggregate, mirroring how calls_assembled pins call nodes.
-    jitc_var_inc_ref(gd->id);
-    call_buffer.getters.push_back(gd);
+        // The header region is physically first, so 'header_offset' is the table's
+        // absolute byte offset. Round up to 8 bytes to keep later u64 tables aligned.
+        gd->header_offset = call_buffer.fused_offset_size;
+        call_buffer.fused_offset_size += align_up((gd->count + 1) * tsize, 8u);
+
+        // Keep the node (hence its value references, hence the source data) alive
+        // through the aggregate, mirroring how calls_assembled pins call nodes.
+        jitc_var_inc_ref(gd->id);
+        call_buffer.getters.push_back(gd);
+    }
 
     JitBackend backend = (JitBackend) v->backend;
     if (jitc_is_llvm(backend))
@@ -1095,29 +1148,26 @@ void jitc_call_upload(ThreadState *ts) {
     for (CallData *call : calls_assembled)
         n_entries += 2 * call->offset_count;
 
-    // ..and 'count + 1' per getter (1 per instance, 1 for the null instance)
+    // ..and up to two per getter value (including one for the null instance)
     for (GetterData *gd : call_buffer.getters)
-        n_entries += gd->count + 1;
+        n_entries += 2 * (gd->count + 1);
 
     AggregationEntry *agg = (AggregationEntry *) jitc_malloc(
         backend, sizeof(AggregationEntry) * n_entries, /*shared=*/true);
     AggregationEntry *p = agg;
 
-    // Offset-table slots are deliberately written as two 32-bit halves so
-    // that ``record_ts.cpp`` records them as opaque values rather than
-    // variable references.
-    auto put_u64 = [&p](uint32_t offset, uint64_t value) {
-        p->offset = offset;
-        p->size = 4;
-        p->resource_kind = 0;
-        p->src = (const void *) (uintptr_t) (uint32_t) value;
-        p++;
-
-        p->offset = offset + 4;
-        p->size = 4;
-        p->resource_kind = 0;
-        p->src = (const void *) (uintptr_t) (uint32_t) (value >> 32);
-        p++;
+    // 8-byte literals (offset-table slots and non-pointer getter values) are
+    // written as two 32-bit halves so MetalThreadState::aggregate() and
+    // RecordThreadState::record_aggregate() don't confuse them with 8-byte
+    // device buffer pointers.
+    auto put_lit = [&p](uint32_t offset, uint32_t size, uint64_t value) {
+        for (uint32_t i = 0; i < size; i += 4, value >>= 32) {
+            p->offset = offset + i;
+            p->size = (int16_t) std::min(size, 4u);
+            p->resource_kind = 0;
+            p->src = (const void *) (uintptr_t) (uint32_t) value;
+            p++;
+        }
     };
 
     // Part 1: offset tables
@@ -1139,7 +1189,7 @@ void jitc_call_upload(ThreadState *ts) {
         }
 
         for (uint32_t i = 0; i < call->offset_count; ++i)
-            put_u64(call->offset_base + i * (uint32_t) sizeof(uint64_t), offset_entries[i]);
+            put_lit(call->offset_base + i * (uint32_t) sizeof(uint64_t), 8, offset_entries[i]);
     }
 
     // Part 2: capture slots
@@ -1153,31 +1203,16 @@ void jitc_call_upload(ThreadState *ts) {
         uint32_t tsize = type_size[(int) gd->type];
 
         // Null slot (index 0): masked out at read time, zeroed defensively.
-        p->offset = gd->header_offset;
-        p->size = (int16_t) tsize;
-        p->src = 0;
-        p->resource_kind = 0;
-        p++;
+        put_lit(gd->header_offset, tsize, 0);
 
         for (uint32_t j = 0; j < gd->count; ++j) {
             uint32_t off = gd->header_offset + (j + 1) * tsize,
                      vi  = (uint32_t) gd->values[j];
-            p->offset = off;
-            p->resource_kind = 0;
-            if (!vi) { // absent callable -> zero
-                p->size = (int16_t) tsize;
-                p->src  = 0;
-            } else {
-                const Variable *vv = jitc_var(vi);
-                if (vv->is_literal()) { // literal -> embed by value
-                    p->size = (int16_t) tsize;
-                    p->src  = (const void *) vv->literal;
-                } else { // opaque -> copy by pointer
-                    p->size = (int16_t) -(int) tsize;
-                    p->src  = vv->data;
-                }
-            }
-            p++;
+            const Variable *vv = vi ? jitc_var(vi) : nullptr;
+            if (!vv || (vv->is_literal() && gd->type != VarType::Pointer))
+                put_lit(off, tsize, vv ? vv->literal : 0);
+            else
+                jitc_call_capture_entry(p++, vv, off);
         }
     }
 
@@ -1203,10 +1238,7 @@ void jitc_call_upload(ThreadState *ts) {
         jitc_var_dec_ref(call->id);
     calls_assembled.clear();
 
-    // Release getter nodes collected during assembly
-    for (GetterData *gd : call_buffer.getters)
-        jitc_var_dec_ref(gd->id);
-    call_buffer.getters.clear();
+    call_buffer.release_getters();
 }
 
 std::vector<CallReduceRecord> call_reduce_cache;

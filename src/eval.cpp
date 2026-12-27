@@ -949,10 +949,7 @@ static void jitc_eval_rollback(size_t callbacks_baseline) {
         jitc_var_dec_ref(call->id);
     calls_assembled.clear();
 
-    // Release references taken by jitc_var_call_getter_assemble()
-    for (GetterData *gd : call_buffer.getters)
-        jitc_var_dec_ref(gd->id);
-    call_buffer.getters.clear();
+    call_buffer.release_getters();
 }
 
 /// Evaluate all computation that is queued on the given ThreadState
