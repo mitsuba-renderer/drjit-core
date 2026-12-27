@@ -421,5 +421,6 @@ int main(int argc, char **argv) {
         return tests_failed == 0 ? 0 : EXIT_FAILURE;
     } catch (const std::exception &e) {
         fprintf(stderr, "Exception: %s\n", e.what());
+        return EXIT_FAILURE;
     }
 }
