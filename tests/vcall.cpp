@@ -1420,3 +1420,51 @@ TEST_ALL(14_frozen_vcall) {
     jit_registry_remove(&a1);
     jit_registry_remove(&a2);
 }
+
+TEST_ALL(15_call_getter_dedup) {
+    // A scalar CallGetter used both at top level and inside callables in the
+    // same kernel must reserve one header slice without overwriting header_offset.
+    Float v1 = dr::opaque<Float>(3.f),
+          v2 = dr::opaque<Float>(5.f);
+    uint32_t values[2] = { v1.index(), v2.index() };
+    UInt32 scalar_self = dr::opaque<UInt32>(2u);
+    Mask true_mask(true);
+    Float shared = Float::steal(jit_var_call_getter(
+        jit_var_type(v1.index()), 2, values, scalar_self.index(), true_mask.index()));
+    jit_assert(strcmp(jit_var_kind_name(shared.index()), "call_getter") == 0);
+    jit_assert(jit_var_size(shared.index()) == 1);
+
+    struct Impl { Float &sh; float scale; };
+    Impl a{ shared, 1.f }, b{ shared, 2.f };
+    const char *domain = "Base";
+    jit_registry_put(backend_name(Backend), domain, &a);
+    jit_registry_put(backend_name(Backend), domain, &b);
+
+    auto f_call = [](void *self2, uint32_t *, uint32_t *outputs) {
+        auto *o = (Impl *) self2;
+        outputs[0] = (o->sh * o->scale).release();
+    };
+
+    UInt32 self(0, 1, 2, 1, 2);
+    Mask active(true, true, true, false, true);
+    uint32_t out = 0;
+    symbolic_call<2, 0, 1>(Backend, backend_name(Backend), domain, false,
+                           self.index(), active.index(), f_call, nullptr, &out);
+    jit_assert(strcmp(jit_var_kind_name(out), "call_output") == 0);
+
+    Float x = dr::opaque<Float>(4.f, 5);
+    Float top_use = shared + x;
+    Float call_use = Float::steal(out);
+    jit_var_schedule(top_use.index());
+    jit_var_schedule(call_use.index());
+    jit_assert(strcmp(top_use.str(), "[9, 9, 9, 9, 9]") == 0);
+    jit_assert(strcmp(call_use.str(), "[0, 5, 10, 0, 10]") == 0);
+
+    // Reusing the same un-evaluated scalar getter in a second kernel verifies
+    // header_offset was reset after upload.
+    Float second_use = shared + dr::opaque<Float>(1.f, 5);
+    jit_assert(strcmp(second_use.str(), "[6, 6, 6, 6, 6]") == 0);
+
+    jit_registry_remove(&a);
+    jit_registry_remove(&b);
+}

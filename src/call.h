@@ -191,8 +191,8 @@ struct GetterData {
     /// Callable count. The table has 'count + 1' entries (entry 0 is the null instance).
     uint32_t count = 0;
 
-    /// Byte offset of the table in the header region, assigned during codegen.
-    uint32_t header_offset = 0;
+    /// Byte offset of the table in the header region, or -1 if unassigned.
+    uint32_t header_offset = (uint32_t) -1;
 
     /// Strong reference to the values. Entry 'i' maps to instance 'i+1'.
     std::vector<Ref> values;
@@ -233,6 +233,9 @@ struct CallBufferState {
         data_entries.clear();
         getters.clear();
     }
+
+    /// Reset each getter's header offset, release its reference, and clear
+    void release_getters();
 };
 
 extern CallBufferState call_buffer;

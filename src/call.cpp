@@ -63,6 +63,14 @@ std::vector<CallData *> calls_assembled;
 /// This global field stores the running call data state during compilation
 CallBufferState call_buffer;
 
+void CallBufferState::release_getters() {
+    for (GetterData *gd : getters) {
+        gd->header_offset = (uint32_t) -1;
+        jitc_var_dec_ref(gd->id);
+    }
+    getters.clear();
+}
+
 /// Scratch buffer holding one call's offset table. Used in jitc_call_update().
 static std::vector<uint64_t> offset_entries;
 
@@ -747,17 +755,22 @@ uint32_t jitc_var_call_getter(VarType type, uint32_t count,
 void jitc_var_call_getter_assemble(Variable *v, const Variable *index,
                                    const Variable *mask) {
     GetterData *gd = (GetterData *) v->data;
-    uint32_t tsize = type_size[(int) gd->type];
 
-    // The header region is physically first, so 'header_offset' is the table's
-    // absolute byte offset. Round up to 8 bytes to keep later u64 tables aligned.
-    gd->header_offset = call_buffer.fused_offset_size;
-    call_buffer.fused_offset_size += align_up((gd->count + 1) * tsize, 8u);
+    // Reserve a header slice once per kernel: the same scalar CallGetter can be
+    // emitted multiple times (e.g. both at top level and inline inside callables).
+    if (gd->header_offset == (uint32_t) -1) {
+        uint32_t tsize = type_size[(int) gd->type];
 
-    // Keep the node (hence its value references, hence the source data) alive
-    // through the aggregate, mirroring how calls_assembled pins call nodes.
-    jitc_var_inc_ref(gd->id);
-    call_buffer.getters.push_back(gd);
+        // The header region is physically first, so 'header_offset' is the table's
+        // absolute byte offset. Round up to 8 bytes to keep later u64 tables aligned.
+        gd->header_offset = call_buffer.fused_offset_size;
+        call_buffer.fused_offset_size += align_up((gd->count + 1) * tsize, 8u);
+
+        // Keep the node (hence its value references, hence the source data) alive
+        // through the aggregate, mirroring how calls_assembled pins call nodes.
+        jitc_var_inc_ref(gd->id);
+        call_buffer.getters.push_back(gd);
+    }
 
     JitBackend backend = (JitBackend) v->backend;
     if (jitc_is_llvm(backend))
@@ -1203,10 +1216,7 @@ void jitc_call_upload(ThreadState *ts) {
         jitc_var_dec_ref(call->id);
     calls_assembled.clear();
 
-    // Release getter nodes collected during assembly
-    for (GetterData *gd : call_buffer.getters)
-        jitc_var_dec_ref(gd->id);
-    call_buffer.getters.clear();
+    call_buffer.release_getters();
 }
 
 std::vector<CallReduceRecord> call_reduce_cache;
