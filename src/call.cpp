@@ -135,7 +135,7 @@ void jitc_call_layout_params(const ThreadState *ts, uint32_t &align,
 
 void jitc_call_capture_entry(AggregationEntry *p, const Variable *v,
                              uint32_t offset) {
-    bool is_pointer = (VarType) v->type == VarType::Pointer;
+    bool is_pointer = v->is_literal() && (VarType) v->type == VarType::Pointer;
     p->offset        = offset;
     p->size          = is_pointer ? (int16_t) 8 : (int16_t) -(int) type_size[v->type];
     p->resource_kind = is_pointer ? (uint16_t) v->resource_kind() : (uint16_t) 0;
@@ -1108,29 +1108,26 @@ void jitc_call_upload(ThreadState *ts) {
     for (CallData *call : calls_assembled)
         n_entries += 2 * call->offset_count;
 
-    // ..and 'count + 1' per getter (1 per instance, 1 for the null instance)
+    // ..and up to two per getter value (including one for the null instance)
     for (GetterData *gd : call_buffer.getters)
-        n_entries += gd->count + 1;
+        n_entries += 2 * (gd->count + 1);
 
     AggregationEntry *agg = (AggregationEntry *) jitc_malloc(
         backend, sizeof(AggregationEntry) * n_entries, /*shared=*/true);
     AggregationEntry *p = agg;
 
-    // Offset-table slots are deliberately written as two 32-bit halves so
-    // that ``record_ts.cpp`` records them as opaque values rather than
-    // variable references.
-    auto put_u64 = [&p](uint32_t offset, uint64_t value) {
-        p->offset = offset;
-        p->size = 4;
-        p->resource_kind = 0;
-        p->src = (const void *) (uintptr_t) (uint32_t) value;
-        p++;
-
-        p->offset = offset + 4;
-        p->size = 4;
-        p->resource_kind = 0;
-        p->src = (const void *) (uintptr_t) (uint32_t) (value >> 32);
-        p++;
+    // 8-byte literals (offset-table slots and non-pointer getter values) are
+    // written as two 32-bit halves so MetalThreadState::aggregate() and
+    // RecordThreadState::record_aggregate() don't confuse them with 8-byte
+    // device buffer pointers.
+    auto put_lit = [&p](uint32_t offset, uint32_t size, uint64_t value) {
+        for (uint32_t i = 0; i < size; i += 4, value >>= 32) {
+            p->offset = offset + i;
+            p->size = (int16_t) std::min(size, 4u);
+            p->resource_kind = 0;
+            p->src = (const void *) (uintptr_t) (uint32_t) value;
+            p++;
+        }
     };
 
     // Part 1: offset tables
@@ -1152,7 +1149,7 @@ void jitc_call_upload(ThreadState *ts) {
         }
 
         for (uint32_t i = 0; i < call->offset_count; ++i)
-            put_u64(call->offset_base + i * (uint32_t) sizeof(uint64_t), offset_entries[i]);
+            put_lit(call->offset_base + i * (uint32_t) sizeof(uint64_t), 8, offset_entries[i]);
     }
 
     // Part 2: capture slots
@@ -1166,31 +1163,16 @@ void jitc_call_upload(ThreadState *ts) {
         uint32_t tsize = type_size[(int) gd->type];
 
         // Null slot (index 0): masked out at read time, zeroed defensively.
-        p->offset = gd->header_offset;
-        p->size = (int16_t) tsize;
-        p->src = 0;
-        p->resource_kind = 0;
-        p++;
+        put_lit(gd->header_offset, tsize, 0);
 
         for (uint32_t j = 0; j < gd->count; ++j) {
             uint32_t off = gd->header_offset + (j + 1) * tsize,
                      vi  = (uint32_t) gd->values[j];
-            p->offset = off;
-            p->resource_kind = 0;
-            if (!vi) { // absent callable -> zero
-                p->size = (int16_t) tsize;
-                p->src  = 0;
-            } else {
-                const Variable *vv = jitc_var(vi);
-                if (vv->is_literal()) { // literal -> embed by value
-                    p->size = (int16_t) tsize;
-                    p->src  = (const void *) vv->literal;
-                } else { // opaque -> copy by pointer
-                    p->size = (int16_t) -(int) tsize;
-                    p->src  = vv->data;
-                }
-            }
-            p++;
+            const Variable *vv = vi ? jitc_var(vi) : nullptr;
+            if (!vv || (vv->is_literal() && gd->type != VarType::Pointer))
+                put_lit(off, tsize, vv ? vv->literal : 0);
+            else
+                jitc_call_capture_entry(p++, vv, off);
         }
     }
 

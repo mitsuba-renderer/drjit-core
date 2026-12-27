@@ -1468,3 +1468,60 @@ TEST_ALL(15_call_getter_dedup) {
     jit_registry_remove(&a);
     jit_registry_remove(&b);
 }
+
+TEST_ALL_FP32(16_call_getter_u64_frozen) {
+    using UInt64 = Array<uint64_t>;
+
+    // Include a 64-bit literal matching a live allocation address so
+    // RecordThreadState::record_aggregate() must keep it as a literal rather
+    // than a tracked pointer, alongside an absent slot and an evaluated scalar.
+    UInt32 dummy = dr::opaque<UInt32>(7u);
+    uint64_t alias_lit = (uint64_t) (uintptr_t) dummy.data();
+
+    auto func = [alias_lit](UInt32 self, Mask mask, UInt64 opq) {
+        UInt64 lit(20000000000ULL), lit_alias(alias_lit);
+        uint32_t values[4] = { lit.index(), 0, opq.index(), lit_alias.index() };
+        return UInt64::steal(jit_var_call_getter(
+            VarType::UInt64, 4, values, self.index(), mask.index()));
+    };
+
+    FrozenFunction frozen(Backend, func);
+    for (uint32_t i = 0; i < 3; ++i) {
+        UInt32 self = (arange<UInt32>(10 + i) + i) % 5;
+        Mask mask = neq(arange<UInt32>(10 + i) % 4, UInt32(3));
+        UInt64 opq = dr::opaque<UInt64>(40000000000ULL + i);
+        UInt64 expected = select(
+            mask,
+            select(eq(self, UInt32(1)), UInt64(20000000000ULL),
+            select(eq(self, UInt32(3)), opq,
+            select(eq(self, UInt32(4)), UInt64(alias_lit), UInt64(0)))),
+            UInt64(0));
+        jit_assert(all(eq(frozen(self, mask, opq), expected)));
+    }
+}
+
+TEST_ALL_FP32(17_call_getter_pointer) {
+    // Literal pointers are embedded by value, while evaluated ones must be
+    // copied from their storage.
+    UInt32 buf = dr::opaque<UInt32>(7u);
+    uint64_t addr = (uint64_t) (uintptr_t) buf.data();
+    uint32_t literal = jit_var_pointer(Backend, buf.data(), buf.index(), 0);
+    void *storage = nullptr;
+    uint32_t evaluated = jit_var_data(literal, &storage);
+    jit_assert(strcmp(jit_var_kind_name(evaluated), "evaluated") == 0);
+
+    uint32_t values[2] = { literal, evaluated };
+    UInt32 self(1, 2);
+    Mask mask(true);
+    uint32_t result = jit_var_call_getter(VarType::Pointer, 2, values,
+                                          self.index(), mask.index());
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint64_t value = 0;
+        jit_var_read(result, i, &value);
+        jit_assert(value == addr);
+    }
+
+    jit_var_dec_ref(result);
+    jit_var_dec_ref(evaluated);
+    jit_var_dec_ref(literal);
+}
