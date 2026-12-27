@@ -96,24 +96,22 @@ void symbolic_call(
             call_inputs[i] = jit_var_call_input(inputs[i]);
         }
 
+        size_t n_inst = 0;
         {
             dr::scoped_set_mask mask_guard(backend, jit_var_call_mask(backend));
             for (size_t i = 0; i < n_callables; ++i) {
-                checkpoints[i] = rec.checkpoint_and_rewind();
+                uint32_t call_index = (uint32_t) i + 1;
+                void *ptr = jit_registry_ptr(variant, domain, call_index);
+                if (!ptr)
+                    continue;
 
-                uint32_t call_index =  (uint32_t) i + 1;
-
-                void *ptr =
-                    jit_registry_ptr(variant, domain, call_index);
-
-                scoped_set_self set_self(backend,
-                    call_index);
-
-                call(ptr, call_inputs, &rv_values[i * n_outputs]);
-                inst_id[i] = call_index;
+                checkpoints[n_inst] = rec.checkpoint_and_rewind();
+                scoped_set_self set_self(backend, call_index);
+                call(ptr, call_inputs, &rv_values[n_inst * n_outputs]);
+                inst_id[n_inst++] = call_index;
             }
 
-            checkpoints[n_callables] = rec.checkpoint_and_rewind();
+            checkpoints[n_inst] = rec.checkpoint_and_rewind();
         }
 
         jit_new_scope(backend);
@@ -121,12 +119,12 @@ void symbolic_call(
         jit_var_call(
             domain, symbolic,
             self, mask,
-            (uint32_t) n_callables,
+            (uint32_t) n_inst,
             (uint32_t) n_callables,
             inst_id,
             (uint32_t) n_inputs,
             call_inputs,
-            (uint32_t) n_callables * n_outputs,
+            (uint32_t) n_inst * n_outputs,
             rv_values,
             checkpoints,
             outputs
@@ -136,7 +134,7 @@ void symbolic_call(
             jit_var_dec_ref(call_inputs[i]);
         }
 
-        for (size_t i = 0; i < n_callables * n_outputs; ++i) {
+        for (size_t i = 0; i < n_inst * n_outputs; ++i) {
             jit_var_dec_ref(rv_values[i]);
         }
 
@@ -449,7 +447,9 @@ TEST_ALL(03_devirtualize) {
             bool optimize_output = i == 1;
 
             jit_assert(is_call_output(rv0.index()) != (optimize_output && literal_input));
-            jit_assert(is_call_output(rv1.index()) == true);
+            jit_assert(strcmp(jit_var_kind_name(rv1.index()),
+                              (optimize_output && literal_input) ? "call_getter"
+                                                                 : "call_output") == 0);
             jit_assert(is_call_output(rv2.index()) != optimize_output);
 
             jit_var_schedule(rv0.index());
@@ -1524,4 +1524,145 @@ TEST_ALL_FP32(17_call_getter_pointer) {
     jit_var_dec_ref(result);
     jit_var_dec_ref(evaluated);
     jit_var_dec_ref(literal);
+}
+
+TEST_ALL(18_auto_getter) {
+    struct Impl {
+        bool flag;
+        Float ev, &sh;
+        UInt32 dirty;
+        float delta;
+    };
+
+    Float shared = dr::opaque<Float>(9.f);
+    Impl a{ true,  dr::opaque<Float>(3.f), shared, dr::opaque<UInt32>(10u), 1.f },
+         b{ false, dr::opaque<Float>(5.f), shared, dr::opaque<UInt32>(20u), 2.f };
+    int b_removed = 0;
+    const char *domain = "Base";
+    uint32_t id_a = jit_registry_put(backend_name(Backend), domain, &a);
+    uint32_t id_m = jit_registry_put(backend_name(Backend), domain, &b_removed);
+    uint32_t id_b = jit_registry_put(backend_name(Backend), domain, &b);
+    jit_assert(id_a == 1 && id_m == 2 && id_b == 3);
+    jit_registry_remove(&b_removed); // sparse IDs {1, 3} with max_inst_id == 3
+
+    auto f_call = [](void *self2, uint32_t *inputs, uint32_t *outputs) {
+        auto *o = (Impl *) self2;
+        if (o->flag)
+            scatter(o->dirty, UInt32(11), UInt32(0));
+        outputs[0] = Mask(o->flag).release();
+        outputs[1] = Float(o->ev).release();
+        outputs[2] = Float(o->sh).release();
+        outputs[3] = UInt32(o->dirty).release();
+        outputs[4] = (Float::borrow(inputs[0]) + o->delta).release();
+    };
+
+    UInt32 self(0, 1, 3, 1, 3);
+    Mask active(true, true, true, false, true);
+    Float x = dr::opaque<Float>(4.f, 5);
+    uint32_t in_idx = x.index();
+
+    for (int opt = 0; opt <= 1; ++opt) {
+        a.dirty = dr::opaque<UInt32>(10u);
+        jit_set_flag(JitFlag::OptimizeCalls, (uint32_t) opt);
+        uint32_t out[5] = {};
+        symbolic_call<3, 1, 5>(Backend, backend_name(Backend), domain, false,
+                               self.index(), active.index(), f_call, &in_idx, out);
+
+        const char *c = "call_output", *g = opt ? "call_getter" : c,
+                   *kinds[5] = { g, g, opt ? "and" : c, c, c };
+        for (uint32_t k = 0; k < 5; ++k) {
+            jit_assert(strcmp(jit_var_kind_name(out[k]), kinds[k]) == 0);
+            jit_var_schedule(out[k]);
+        }
+
+        jit_assert(strcmp(Mask::steal(out[0]).str(), "[0, 1, 0, 0, 0]") == 0);
+        jit_assert(strcmp(Float::steal(out[1]).str(), "[0, 3, 5, 0, 5]") == 0);
+        jit_assert(strcmp(Float::steal(out[2]).str(), "[0, 9, 9, 0, 9]") == 0);
+        jit_assert(strcmp(UInt32::steal(out[3]).str(), "[0, 10, 20, 0, 20]") == 0);
+        jit_assert(strcmp(Float::steal(out[4]).str(), "[0, 5, 6, 0, 6]") == 0);
+        jit_assert(strcmp(a.dirty.str(), "[11]") == 0);
+    }
+
+    // Scalar self with wider input broadcasts getter width to 5.
+    auto f_ev = [](void *self2, uint32_t *, uint32_t *outputs) {
+        outputs[0] = Float(((Impl *) self2)->ev).release();
+    };
+    UInt32 scalar_self = dr::opaque<UInt32>(id_b);
+    Mask true_mask(true);
+    uint32_t bcast = 0;
+    symbolic_call<3, 1, 1>(Backend, backend_name(Backend), domain, false,
+                           scalar_self.index(), true_mask.index(), f_ev, &in_idx, &bcast);
+    jit_assert(strcmp(jit_var_kind_name(bcast), "call_getter") == 0);
+    jit_assert(strcmp(Float::steal(bcast).str(), "[5, 5, 5, 5, 5]") == 0);
+
+    jit_registry_remove(&a);
+    jit_registry_remove(&b);
+}
+
+TEST_ALL(19_auto_getter_nested) {
+    // The inner call is lowered to a getter indexed by the symbolic 'self'
+    // that the enclosing callable receives as an input.
+    struct Impl { Float value; float scale; };
+    Impl a{ dr::opaque<Float>(3.f), 1.f }, b{ dr::opaque<Float>(5.f), 2.f };
+    const char *domain = "Base";
+    jit_registry_put(backend_name(Backend), domain, &a);
+    jit_registry_put(backend_name(Backend), domain, &b);
+
+    auto f_outer = [](void *self2, uint32_t *inputs, uint32_t *outputs) {
+        auto f_inner = [](void *self3, uint32_t *, uint32_t *outputs2) {
+            outputs2[0] = Float(((Impl *) self3)->value).release();
+        };
+        Mask active(true);
+        uint32_t inner = 0;
+        symbolic_call<2, 0, 1>(Backend, backend_name(Backend), "Base", true,
+                               inputs[0], active.index(), f_inner, nullptr, &inner);
+        jit_assert(strcmp(jit_var_kind_name(inner), "call_getter") == 0);
+        outputs[0] = (Float::steal(inner) * ((Impl *) self2)->scale).release();
+    };
+
+    UInt32 self(0, 1, 2, 1, 2), inner_self(1, 2, 1, 0, 2);
+    Mask active(true);
+    uint32_t in = inner_self.index(), out = 0;
+    symbolic_call<2, 1, 1>(Backend, backend_name(Backend), domain, false,
+                           self.index(), active.index(), f_outer, &in, &out);
+    jit_assert(strcmp(Float::steal(out).str(), "[0, 5, 6, 0, 10]") == 0);
+
+    jit_registry_remove(&a);
+    jit_registry_remove(&b);
+}
+
+TEST_ALL_FP32(20_auto_getter_frozen) {
+    struct Impl { UInt32 value; };
+    Impl a, b;
+    const char *domain = "Base";
+    jit_registry_put(backend_name(Backend), domain, &a);
+    jit_registry_put(backend_name(Backend), domain, &b);
+
+    auto f_call = [](void *self2, uint32_t *, uint32_t *outputs) {
+        outputs[0] = UInt32(((Impl *) self2)->value).release();
+    };
+
+    // One instance returns a literal, the other an evaluated function input
+    auto func = [&](UInt32 self, UInt32 opaque) {
+        a.value = UInt32(10);
+        b.value = opaque;
+        Mask active(true);
+        uint32_t out = 0;
+        symbolic_call<2, 0, 1>(Backend, backend_name(Backend), domain, false,
+                               self.index(), active.index(), f_call, nullptr, &out);
+        jit_assert(strcmp(jit_var_kind_name(out), "call_getter") == 0);
+        return UInt32::steal(out);
+    };
+
+    FrozenFunction frozen(Backend, func);
+    for (uint32_t i = 0; i < 3; ++i) {
+        UInt32 self = (arange<UInt32>(10 + i) + i) % 3,
+               opaque = dr::opaque<UInt32>(20 + i),
+               expected = select(eq(self, UInt32(1)), UInt32(10),
+                                 select(eq(self, UInt32(2)), opaque, UInt32(0)));
+        jit_assert(all(eq(frozen(self, opaque), expected)));
+    }
+
+    jit_registry_remove(&a);
+    jit_registry_remove(&b);
 }

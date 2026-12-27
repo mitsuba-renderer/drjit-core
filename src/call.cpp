@@ -457,6 +457,54 @@ void jitc_var_call(const char *name, bool symbolic, uint32_t self,
     }
 
     // =====================================================
+    // 3b. Devirtualize scalar literal / evaluated outputs
+    // =====================================================
+
+    // Lower outputs where every instance returns a scalar literal or non-dirty
+    // evaluated variable: uniform values fold via 'jitc_var_and()', while
+    // per-instance values lower to 'jitc_var_call_getter()'.
+    std::vector<Ref> devirt_out(n_out);
+    uint32_t n_devirt = 0;
+    if (optimize) {
+        std::vector<uint32_t> getter_values;
+
+        for (uint32_t j = 0; j < n_out; ++j) {
+            uint32_t first = inner_out[j];
+            const Variable *v0 = jitc_var(first);
+            VarType vt = (VarType) v0->type;
+            bool uniform = true,
+                 scalar_value = true;
+
+            for (uint32_t i = 0; i < n_inst; ++i) {
+                uint32_t idx = inner_out[i * n_out + j];
+                const Variable *vi = jitc_var(idx);
+                if (!(vi->is_literal() || vi->is_evaluated()) ||
+                    vi->is_array() || vi->is_dirty()) {
+                    scalar_value = false;
+                    break;
+                }
+                uniform &= idx == first ||
+                           (v0->is_literal() && vi->is_literal() &&
+                            v0->literal == vi->literal);
+            }
+
+            if (!scalar_value)
+                continue;
+
+            if (uniform) {
+                devirt_out[j] = steal(jitc_var_and(first, mask));
+            } else {
+                getter_values.resize(max_inst_id);
+                for (uint32_t i = 0; i < n_inst; ++i)
+                    getter_values[inst_id[i] - 1] = inner_out[i * n_out + j];
+                devirt_out[j] = steal(jitc_var_call_getter(
+                    vt, max_inst_id, getter_values.data(), self, mask));
+            }
+            n_devirt++;
+        }
+    }
+
+    // =====================================================
     // 3. Stash information about inputs and outputs
     // =====================================================
     //
@@ -530,8 +578,10 @@ void jitc_var_call(const char *name, bool symbolic, uint32_t self,
 
         uint32_t slot_start = (uint32_t) call->slots.size();
 
-        for (uint32_t j = 0; j < n_out; ++j)
-            jitc_var_call_analyze(call.get(), i, inner_out[j + i * n_out]);
+        for (uint32_t j = 0; j < n_out; ++j) {
+            if (!devirt_out[j])
+                jitc_var_call_analyze(call.get(), i, inner_out[j + i * n_out]);
+        }
 
         for (uint32_t j = checkpoints[i]; j != checkpoints[i + 1]; ++j)
             jitc_var_call_analyze(call.get(), i,
@@ -571,32 +621,22 @@ void jitc_var_call(const char *name, bool symbolic, uint32_t self,
     // 6. Create output variables
     // =====================================================
 
-    // Optimize calling conventions by reordering inputs
-    uint32_t n_devirt = 0;
-
     call->inner_out.resize(n_inner_out, 0);
 
     for (uint32_t i = 0; i < n_out; ++i) {
-        uint32_t index = inner_out[i];
-        const Variable *v = jitc_var(index);
-
-        bool uniform = true;
         for (uint32_t j = 0; j < n_inst; ++j) {
             uint32_t index2 = inner_out[j * n_out + i];
-            uniform &= index == index2;
             jitc_var_inc_ref(index2);
             call->inner_out[j * n_out + i] = index2;
         }
 
-        // Devirtualize uniform scalar literals when optimizations are enabled
-        if (uniform && optimize && v->is_literal()) {
-            out[i] = jitc_var_and(index, mask);
-            n_devirt++;
+        if (devirt_out[i]) {
+            out[i] = devirt_out[i].release();
             call->outer_out.push_back(WeakRef());
         } else {
-
             uint32_t out_index =
-                jitc_var_new_node_1(backend, VarKind::CallOutput, (VarType) v->type,
+                jitc_var_new_node_1(backend, VarKind::CallOutput,
+                                    (VarType) jitc_var(inner_out[i])->type,
                                     size, symbolic, call_v, jitc_var(call_v), i);
             Variable *v2 = jitc_var(out_index);
             v2->literal = i;
